@@ -18,9 +18,10 @@ use gpui::{
     ListState, Point, Task, TaskExt, actions, list, prelude::*,
 };
 use jupyter_protocol::JupyterKernelspec;
+use language::language_settings::all_language_settings;
 use language::{Language, LanguageRegistry};
 use log;
-use project::{Project, ProjectEntryId, ProjectPath, WorktreeId};
+use project::{DisableAiSettings, Project, ProjectEntryId, ProjectPath, WorktreeId};
 use settings::Settings as _;
 use ui::{CommonAnimationExt, KeyBinding, Tooltip, prelude::*};
 use workspace::item::{ItemEvent, SaveOptions, TabContentParams};
@@ -144,6 +145,9 @@ impl NotebookEditor {
             .spawn_in(window, async move |_, _| notebook_language.await)
             .shared();
 
+        // SUZURI: see `edit_prediction_project`.
+        let edit_prediction_project = Self::edit_prediction_project(&project, &notebook_item, cx);
+
         let mut cell_order = vec![]; // Vec<CellId>
         let mut cell_map = HashMap::default(); // HashMap<CellId, Cell>
 
@@ -152,7 +156,14 @@ impl NotebookEditor {
             let cell = notebook_item.read(cx).notebook.cells[index].clone();
             let cell_id = cell.id();
             cell_order.push(cell_id.clone());
-            let cell_entity = Cell::load(&cell, &languages, notebook_language.clone(), window, cx);
+            let cell_entity = Cell::load(
+                &cell,
+                &languages,
+                notebook_language.clone(),
+                edit_prediction_project.clone(),
+                window,
+                cx,
+            );
 
             match &cell_entity {
                 Cell::Code(code_cell) => {
@@ -276,6 +287,23 @@ impl NotebookEditor {
             kernel.kill();
         }
     }
+
+    // SUZURI: begin. A cell's buffer has no file, so nothing downstream can tell that
+    // the notebook it belongs to is excluded from AI features. Check it here.
+    /// The project to request edit predictions for in this notebook's code cells, or
+    /// `None` when `disable_ai` or `edit_predictions.disabled_globs` excludes the file.
+    /// Read when a cell is created, so changing either applies on reopening the notebook.
+    fn edit_prediction_project(
+        project: &Entity<Project>,
+        notebook_item: &Entity<NotebookItem>,
+        cx: &App,
+    ) -> Option<Entity<Project>> {
+        let file = notebook_item.read(cx).buffer.read(cx).file()?;
+        let enabled = !DisableAiSettings::is_ai_disabled_for_file(Some(file), cx)
+            && all_language_settings(Some(file), cx).edit_predictions_enabled_for_file(file, cx);
+        enabled.then(|| project.clone())
+    }
+    // SUZURI: end
 
     fn refresh_kernelspecs(project: &Entity<Project>, worktree_id: WorktreeId, cx: &mut App) {
         ReplStore::global(cx)
@@ -1080,6 +1108,8 @@ impl NotebookEditor {
         let new_cell_id: CellId = Uuid::new_v4().into();
         let languages = self.languages.clone();
         let notebook_language = self.notebook_language.clone();
+        let edit_prediction_project =
+            Self::edit_prediction_project(&self.project, &self.notebook_item, cx);
         let metadata: nbformat::v4::CellMetadata =
             serde_json::from_str("{}").expect("empty object should parse");
 
@@ -1091,6 +1121,7 @@ impl NotebookEditor {
                 String::new(),
                 languages,
                 notebook_language,
+                edit_prediction_project,
                 window,
                 cx,
             )
@@ -2286,7 +2317,7 @@ fn upgrade_notebook(notebook: nbformat::Notebook) -> anyhow::Result<nbformat::v4
 mod tests {
     use super::*;
     use feature_flags::FeatureFlag as _;
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{BorrowAppContext as _, TestAppContext, VisualTestContext};
     use jupyter_protocol::{ExecutionState, KernelInfoReply};
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -2404,6 +2435,56 @@ mod tests {
         let value = serde_json::to_value(notebook)?;
         assert_eq!(value["cells"][0]["id"], "cell-one");
         Ok(())
+    }
+
+    fn code_cell_editor(cell: &Cell, cx: &App) -> Entity<editor::Editor> {
+        match cell {
+            Cell::Code(cell) => cell.read(cx).editor().clone(),
+            _ => panic!("expected a code cell"),
+        }
+    }
+
+    // SUZURI: Copilot and Zeta are only attached to editors that have a project to
+    // predict for, so without this no suggestion ever appears in a notebook.
+    #[gpui::test]
+    async fn suzuri_code_cells_have_a_project_for_edit_predictions(cx: &mut TestAppContext) {
+        let (notebook, cx) = open_test_notebook(NOTEBOOK_WITHOUT_A_KERNEL, None, cx).await;
+        notebook.update_in(cx, |notebook, window, cx| {
+            notebook.add_code_block(window, cx);
+            assert_eq!(notebook.cell_order.len(), 2);
+            for cell in notebook.cell_map.values() {
+                let editor = code_cell_editor(cell, cx);
+                let editor = editor.read(cx);
+                assert_eq!(editor.edit_prediction_project(), Some(&notebook.project));
+                assert!(
+                    editor.project().is_none(),
+                    "a cell must not get the project's diffs and language servers"
+                );
+            }
+        });
+    }
+
+    #[gpui::test]
+    async fn suzuri_disabled_globs_apply_to_code_cells(cx: &mut TestAppContext) {
+        let (notebook, cx) = open_test_notebook(NOTEBOOK_WITHOUT_A_KERNEL, None, cx).await;
+        cx.update(|_, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .project
+                        .all_languages
+                        .edit_predictions
+                        .get_or_insert_default()
+                        .disabled_globs = Some(vec!["**/*.ipynb".to_string()].into());
+                });
+            });
+        });
+        notebook.update_in(cx, |notebook, window, cx| {
+            notebook.add_code_block(window, cx);
+            let new_cell = &notebook.cell_map[&notebook.cell_order[notebook.selected_cell_index]];
+            let editor = code_cell_editor(new_cell, cx);
+            assert_eq!(editor.read(cx).edit_prediction_project(), None);
+        });
     }
 
     /// Opens the one-cell notebook with a kernel whose interpreter doesn't exist,

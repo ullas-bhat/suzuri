@@ -11,6 +11,7 @@ use jupyter_protocol::{JupyterMessage, JupyterMessageContent, Stdio};
 use language::{Buffer, Language, LanguageRegistry};
 use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
 use nbformat::v4::{CellId, CellMetadata, CellType};
+use project::Project;
 use settings::Settings as _;
 use ui::{CommonAnimationExt, IconButtonShape, prelude::*};
 use util::ResultExt;
@@ -217,6 +218,7 @@ impl Cell {
         cell: &nbformat::v4::Cell,
         languages: &Arc<LanguageRegistry>,
         notebook_language: Shared<Task<Option<Arc<Language>>>>,
+        edit_prediction_project: Option<Entity<Project>>,
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
@@ -263,6 +265,7 @@ impl Cell {
                         text,
                         languages.clone(),
                         notebook_language,
+                        edit_prediction_project,
                         window,
                         cx,
                     )
@@ -784,6 +787,7 @@ impl CodeCell {
         source: String,
         languages: Arc<LanguageRegistry>,
         notebook_language: Shared<Task<Option<Arc<Language>>>>,
+        edit_prediction_project: Option<Entity<Project>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -809,6 +813,12 @@ impl CodeCell {
             // counted as an edit: closing an untouched notebook then saved it, over
             // whatever had been written to the file meanwhile.
             editor.set_show_gutter(false, cx);
+            // SUZURI: set before this closure returns, because the edit prediction
+            // provider is assigned as soon as the editor exists.
+            match edit_prediction_project {
+                Some(project) => editor.set_edit_prediction_project(Some(project)),
+                None => editor.set_show_edit_predictions(Some(false), window, cx),
+            }
             editor.set_use_modal_editing(true);
             editor
         });
@@ -1499,7 +1509,7 @@ mod tests {
         let cx = cx.add_empty_window();
         let loaded = cx.update(|window, cx| {
             let language = Task::ready(None).shared();
-            Cell::load(cell, &languages, language, window, cx)
+            Cell::load(cell, &languages, language, None, window, cx)
         });
 
         cx.update(|_, cx| match loaded.to_nbformat_cell(cx) {
@@ -1845,6 +1855,7 @@ mod tests {
                     "Some *emphasized* text".to_string(),
                     languages,
                     notebook_language,
+                    None,
                     window,
                     cx,
                 )

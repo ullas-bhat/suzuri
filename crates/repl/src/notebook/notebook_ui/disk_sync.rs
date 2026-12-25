@@ -289,10 +289,13 @@ impl NotebookEditor {
         cx: &mut Context<Self>,
     ) -> Cell {
         let id = cell.id().clone();
+        let edit_prediction_project =
+            Self::edit_prediction_project(&self.project, &self.notebook_item, cx);
         let cell = Cell::load(
             cell,
             &self.languages,
             self.notebook_language.clone(),
+            edit_prediction_project,
             window,
             cx,
         );

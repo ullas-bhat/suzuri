@@ -206,6 +206,22 @@ impl Editor {
         }
     }
 
+    // SUZURI: begin. Notebook cells are editors without a project, since their buffers
+    // are not project files and must not get its diffs, breakpoints or language
+    // servers. Copilot and Zeta still need to know which project a prediction is for.
+    pub fn set_edit_prediction_project(&mut self, project: Option<Entity<Project>>) {
+        self.edit_prediction_project = project;
+    }
+
+    /// The project edit predictions are requested for: the editor's own, or the one
+    /// given to `set_edit_prediction_project`.
+    pub fn edit_prediction_project(&self) -> Option<&Entity<Project>> {
+        self.project
+            .as_ref()
+            .or(self.edit_prediction_project.as_ref())
+    }
+    // SUZURI: end
+
     pub fn set_show_edit_predictions(
         &mut self,
         show_edit_predictions: Option<bool>,

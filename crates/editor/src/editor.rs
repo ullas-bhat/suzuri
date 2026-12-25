@@ -1056,6 +1056,8 @@ pub struct Editor {
     soft_wrap_mode_override: Option<language_settings::SoftWrap>,
     hard_wrap: Option<usize>,
     project: Option<Entity<Project>>,
+    // SUZURI: see `set_edit_prediction_project`.
+    edit_prediction_project: Option<Entity<Project>>,
     semantics_provider: Option<Rc<dyn SemanticsProvider>>,
     completion_provider: Option<Rc<dyn CompletionProvider>>,
     collaboration_hub: Option<Box<dyn CollaborationHub>>,
@@ -2446,6 +2448,7 @@ impl Editor {
                 .map(|project| Rc::new(project.downgrade()) as _),
             collaboration_hub: project.clone().map(|project| Box::new(project) as _),
             project,
+            edit_prediction_project: None,
             blink_manager: blink_manager.clone(),
             cursor_animations: CursorAnimationStates::default(),
             show_local_selections: true,
