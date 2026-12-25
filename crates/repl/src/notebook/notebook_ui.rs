@@ -1678,9 +1678,15 @@ impl NotebookEditor {
                         if this.is_cell_hidden(index) {
                             return gpui::Empty.into_any_element();
                         }
+                        // A cell hidden by itself is drawn as one line.
+                        if this.is_cell_folded(index) {
+                            let cell = this.render_folded_cell(index, cx);
+                            return this.render_section_controls(index, cell, cx);
+                        }
                         let cell_id = &this.cell_order[index];
                         let cell = this.cell_map.get(cell_id).unwrap();
                         let cell = this.render_cell(index, cell, window, cx).into_any_element();
+                        let cell = this.render_hide_button(index, cell, cx);
                         this.render_section_controls(index, cell, cx)
                     })
                 })
@@ -1815,6 +1821,7 @@ impl Render for NotebookEditor {
             .on_action(cx.listener(Self::collapse_section))
             .on_action(cx.listener(Self::expand_section))
             .on_action(cx.listener(Self::run_selected_section))
+            .on_action(cx.listener(Self::toggle_selected_cell_folded))
             // SUZURI: end
             .on_action(cx.listener(|this, _: &OpenNotebook, window, cx| {
                 this.open_notebook(&OpenNotebook, window, cx)

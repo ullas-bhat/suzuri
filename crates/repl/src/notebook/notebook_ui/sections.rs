@@ -11,6 +11,10 @@
 //! One rule keeps the rest simple: the selected cell is never hidden. When something
 //! selects a hidden cell (undo, a new cell, a jump from the outline), the sections
 //! around it expand.
+//!
+//! Separately, any single cell can be folded into one line that shows how it starts
+//! ("Hide Cell"). A folded cell can still be selected, moved and run. It opens again when
+//! it is edited, so that nobody types into a cell they cannot see.
 
 use super::*;
 use collections::HashSet;
@@ -29,6 +33,8 @@ actions!(
         /// Runs every code cell under the selected cell's Markdown heading, including
         /// its subheadings and cells that are collapsed.
         RunSection,
+        /// Hides the selected cell, with its outputs, behind one line, or shows it again.
+        ToggleCellHidden,
     ]
 );
 
@@ -72,7 +78,10 @@ pub(super) struct Sections {
     cell_sections: HashMap<usize, Range<usize>>,
     /// The heading cells whose sections are collapsed.
     collapsed: HashSet<CellId>,
+    /// The cells inside collapsed sections, which are not drawn at all.
     hidden: HashSet<CellId>,
+    /// The cells hidden one by one, each drawn as a single line.
+    folded: HashSet<CellId>,
     /// The selection the outline was last drawn for.
     selected_cell: Option<CellId>,
 }
@@ -279,11 +288,20 @@ impl NotebookEditor {
         }
 
         self.sections.reveal(self.selected_cell_index);
+        // Every way to start editing a cell ends up in edit mode with that cell selected.
+        if matches!(self.notebook_mode, NotebookMode::Edit)
+            && let Some(id) = self.cell_order.get(self.selected_cell_index)
+            && self.sections.folded.remove(id)
+        {
+            self.cell_list
+                .remeasure_items(self.selected_cell_index..self.selected_cell_index + 1);
+        }
         let hidden = self.sections.hidden_cells();
         let hidden_changed = hidden != self.sections.hidden;
         // The list remembers heights by position, so it also has to measure again when
-        // hidden cells move to other positions.
-        if hidden_changed || (order_changed && !hidden.is_empty()) {
+        // hidden or folded cells move to other positions.
+        let has_short_cells = !hidden.is_empty() || !self.sections.folded.is_empty();
+        if hidden_changed || (order_changed && has_short_cells) {
             self.sections.hidden = hidden;
             self.cell_list.remeasure();
         }
@@ -513,6 +531,179 @@ impl NotebookEditor {
         cx.notify();
     }
 
+    pub(super) fn toggle_selected_cell_folded(
+        &mut self,
+        _: &ToggleCellHidden,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_cell_folded(self.selected_cell_index, window, cx);
+    }
+
+    fn toggle_cell_folded(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.cell_order.get(index).cloned() else {
+            return;
+        };
+        if !self.sections.folded.remove(&id) {
+            self.sections.folded.insert(id);
+            if index == self.selected_cell_index {
+                // Leaves edit mode, which would open the cell again at once.
+                self.enter_command_mode(window, cx);
+            }
+        }
+        self.cell_list.remeasure_items(index..index + 1);
+        cx.notify();
+    }
+
+    pub(super) fn is_cell_folded(&self, index: usize) -> bool {
+        self.cell_order
+            .get(index)
+            .is_some_and(|id| self.sections.folded.contains(id))
+    }
+
+    /// The line drawn in place of a folded cell: how it starts, and what its outputs would
+    /// have shown about a run. Clicking the text shows the cell again.
+    pub(super) fn render_folded_cell(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(cell) = self
+            .cell_order
+            .get(index)
+            .and_then(|id| self.cell_map.get(id))
+        else {
+            return gpui::Empty.into_any_element();
+        };
+        let source = cell.current_source(cx);
+        let preview = match source.lines().find(|line| !line.trim().is_empty()) {
+            Some(line) => line.trim().to_string(),
+            None => "Empty cell".to_string(),
+        };
+        let line_count = source.lines().count();
+        let (is_running, has_error) = match cell {
+            Cell::Code(cell) => {
+                let cell = cell.read(cx);
+                (cell.is_executing(), cell.has_error())
+            }
+            Cell::Markdown(_) | Cell::Raw(_) => (false, false),
+        };
+        let is_selected = index == self.selected_cell_index;
+        let colors = cx.theme().colors();
+
+        v_flex()
+            .w_full()
+            // The same space above the first cell as when it is shown
+            // (`cell_position_spacer`), which `render_section_controls` counts on.
+            .when(index == 0, |this| this.pt(DynamicSpacing::Base12.px(cx)))
+            .child(
+                h_flex()
+                    .w_full()
+                    .h_9()
+                    .pr_6()
+                    .gap(DynamicSpacing::Base08.rems(cx))
+                    .when(is_selected, |this| {
+                        this.bg(colors.element_hover.opacity(0.5))
+                    })
+                    // The gutter's line, as beside every other cell.
+                    .child(
+                        h_flex()
+                            .w(px(GUTTER_WIDTH))
+                            .h_full()
+                            .flex_none()
+                            .justify_center()
+                            .child(div().w(px(1.)).h_full().bg(if is_selected {
+                                colors.icon_accent
+                            } else {
+                                colors.border
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .id(("show-cell", index))
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2()
+                            .cursor_pointer()
+                            .tooltip(|_, cx| {
+                                Tooltip::for_action("Show cell", &ToggleCellHidden, cx)
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.toggle_cell_folded(index, window, cx);
+                            }))
+                            .child(
+                                Icon::new(IconName::EyeOff)
+                                    .size(IconSize::Small)
+                                    .color(Color::Muted),
+                            )
+                            .child(
+                                Label::new(preview)
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted)
+                                    .single_line()
+                                    .truncate(),
+                            )
+                            .when(line_count > 1, |this| {
+                                this.child(
+                                    Label::new(format!("{line_count} lines"))
+                                        .size(LabelSize::Small)
+                                        .color(Color::Placeholder)
+                                        .single_line(),
+                                )
+                            }),
+                    )
+                    .children(render_run_status(is_running, has_error, "Error")),
+            )
+            .into_any_element()
+    }
+
+    /// Adds the button that hides a single cell, shown on hover to the right of it.
+    pub(super) fn render_hide_button(
+        &self,
+        index: usize,
+        cell: AnyElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let group = SharedString::from(format!("notebook-cell-{index}"));
+        // A heading's run button is already at the edge.
+        let has_run_button = self
+            .sections
+            .cell_sections
+            .get(&index)
+            .is_some_and(|section| section.len() > 1);
+        div()
+            .relative()
+            .w_full()
+            .group(group.clone())
+            .child(cell)
+            .child(
+                div()
+                    .absolute()
+                    .top(Self::controls_top(index, cx))
+                    .right(if has_run_button { px(24.) } else { px(0.) })
+                    .visible_on_hover(group)
+                    .child(
+                        IconButton::new(("hide-cell", index), IconName::Eye)
+                            .icon_size(IconSize::Small)
+                            .icon_color(Color::Muted)
+                            .tooltip(|_, cx| {
+                                Tooltip::for_action("Hide cell", &ToggleCellHidden, cx)
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.toggle_cell_folded(index, window, cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Lines controls up with a code cell's run button. The first cell has extra space
+    /// above it (`cell_position_spacer`).
+    fn controls_top(index: usize, cx: &App) -> Pixels {
+        let spacer = if index == 0 {
+            DynamicSpacing::Base12.px(cx)
+        } else {
+            px(0.)
+        };
+        px(CODE_BLOCK_INSET - 2.0) + spacer
+    }
+
     /// Whether the list should draw nothing for this cell.
     pub(super) fn is_cell_hidden(&self, index: usize) -> bool {
         self.sections.is_hidden(index)
@@ -539,14 +730,7 @@ impl NotebookEditor {
         let collapsed = self.sections.is_collapsed(index);
         let has_code = !self.section_code_cells(section.clone()).is_empty();
         let group = SharedString::from(format!("notebook-section-{index}"));
-        // Lines the controls up with a code cell's run button. The first cell has extra
-        // space above it (`cell_position_spacer`).
-        let top = px(CODE_BLOCK_INSET - 2.0)
-            + if index == 0 {
-                DynamicSpacing::Base12.px(cx)
-            } else {
-                px(0.)
-            };
+        let top = Self::controls_top(index, cx);
 
         let chevron = IconButton::new(
             ("toggle-section", index),
@@ -660,21 +844,26 @@ impl NotebookEditor {
             .when(has_code, |this| {
                 this.child(self.render_run_section_button(index, section, cx))
             })
-            .when(is_running, |this| {
-                this.child(
-                    Label::new("Running")
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
-                )
-            })
-            .when(has_error, |this| {
-                this.child(
-                    Label::new("A hidden cell has an error")
-                        .size(LabelSize::Small)
-                        .color(Color::Error),
-                )
-            })
+            .children(render_run_status(
+                is_running,
+                has_error,
+                "A hidden cell has an error",
+            ))
     }
+}
+
+/// What to say about a run whose outputs are out of sight.
+fn render_run_status(
+    is_running: bool,
+    has_error: bool,
+    error_text: &'static str,
+) -> impl Iterator<Item = Label> {
+    let running = is_running.then(|| Label::new("Running").color(Color::Muted));
+    let error = has_error.then(|| Label::new(error_text).color(Color::Error));
+    running
+        .into_iter()
+        .chain(error)
+        .map(|label| label.size(LabelSize::Small).single_line())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1054,6 +1243,48 @@ mod tests {
         assert!(ran(&notebook, cx).is_empty());
     }
 
+    #[gpui::test]
+    async fn test_folding_a_single_cell(cx: &mut TestAppContext) {
+        let (_, _, notebook, cx) = open_notebook(notebook_with(NESTED), cx).await;
+        let folded = |notebook: &Entity<NotebookEditor>, cx: &VisualTestContext| {
+            notebook.read_with(cx, |notebook, _| {
+                (0..notebook.cell_order.len())
+                    .filter(|index| notebook.is_cell_folded(*index))
+                    .collect::<Vec<_>>()
+            })
+        };
+        // From edit mode, as the command palette allows.
+        update(&notebook, cx, |notebook, window, cx| {
+            notebook.selected_cell_index = 2;
+            notebook.enter_edit_mode(&EnterEditMode, window, cx);
+        });
+        update(&notebook, cx, |notebook, window, cx| {
+            notebook.toggle_selected_cell_folded(&ToggleCellHidden, window, cx)
+        });
+        assert_eq!(folded(&notebook, cx), [2]);
+        assert_eq!(state(&notebook, cx), (false, false), "nothing to save");
+
+        // Running it leaves it folded. It moves like any cell, and stays folded.
+        update(&notebook, cx, |notebook, window, cx| {
+            notebook.run_current_cell(&Run, window, cx);
+            notebook.move_cell_up(window, cx);
+        });
+        assert_eq!(folded(&notebook, cx), [1]);
+
+        // Another cell can be folded without moving the selection.
+        update(&notebook, cx, |notebook, window, cx| {
+            notebook.toggle_cell_folded(7, window, cx)
+        });
+        assert_eq!(folded(&notebook, cx), [1, 7]);
+        assert_eq!(selected(&notebook, cx), 1);
+
+        // Editing opens it.
+        update(&notebook, cx, |notebook, window, cx| {
+            notebook.enter_edit_mode(&EnterEditMode, window, cx)
+        });
+        assert_eq!(folded(&notebook, cx), [7]);
+    }
+
     /// Draws the notebook, unlike the tests above, to check that hidden cells take no
     /// space and that drawing alone picks up a changed notebook.
     #[gpui::test]
@@ -1094,6 +1325,19 @@ mod tests {
 
         notebook.update_in(cx, |notebook, window, cx| {
             notebook.set_section_collapsed(1, false, window, cx)
+        });
+        draw(cx);
+        assert_eq!(heights(cx), expanded);
+
+        // A cell folded by itself keeps one line, and gets its height back.
+        notebook.update_in(cx, |notebook, window, cx| {
+            notebook.toggle_cell_folded(2, window, cx)
+        });
+        draw(cx);
+        let folded = heights(cx);
+        assert!(folded[2] > px(0.) && folded[2] < expanded[2]);
+        notebook.update_in(cx, |notebook, window, cx| {
+            notebook.toggle_cell_folded(2, window, cx)
         });
         draw(cx);
         assert_eq!(heights(cx), expanded);

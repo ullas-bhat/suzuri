@@ -1,4 +1,4 @@
-# Notebook headings: outline, collapsing and running a section
+# Notebook headings: outline, collapsing, running a section, hiding a cell
 
 Branch: `notebook-headings`. Based on the fork's `main` at `e53aa52448`, which is Suzuri
 0.9.0 plus the Copilot change (`notebook-copilot.md`).
@@ -14,6 +14,7 @@ higher level, so it includes subheadings.
 | Heading search | `cmd-shift-o` (`ctrl-shift-o` on Linux and Windows). |
 | Collapse and expand | The chevron beside a heading, or left and right while a cell is selected but not being edited, as in VS Code. Left from inside a section collapses that section; again collapses the one around it. |
 | Run a section | The run button that shows on hover, the one beside "N cells hidden", the outline's, or `notebook: run section` in the command palette. Hidden cells run and stay hidden. |
+| Hide one cell | The eye button that shows on hover at the cell's right, or `cmd-k cmd-c` (`ctrl-k ctrl-c`) while it is selected but not being edited. The cell and its outputs shrink to one line. Click the line, use the shortcut again, or edit the cell to show it. |
 
 A collapsed heading shows how many cells it hides, and whether one is running or failed.
 
@@ -23,19 +24,19 @@ New files, which hold nearly all of the logic:
 
 | File | Contents |
 | --- | --- |
-| `crates/repl/src/notebook/notebook_ui/sections.rs` | Finds headings, works out sections, collapses, runs and moves them, and draws the controls. The three actions and most of the tests are here. |
+| `crates/repl/src/notebook/notebook_ui/sections.rs` | Finds headings, works out sections, collapses, runs and moves them, and draws the controls. It also hides single cells, which the code calls folding to keep it apart from cells hidden by a section. The four actions and most of the tests are here. |
 | `crates/repl/src/notebook/notebook_ui/heading_outline.rs` | The view shown in the outline panel and the search popup. |
 
 Hooks in existing files, all marked `SUZURI:`:
 
 | File | Change |
 | --- | --- |
-| `crates/repl/src/notebook/notebook_ui.rs` | The two modules, three fields, the listeners in `render`, and `ItemOutline` in `act_as_type`. `render` calls `sync_sections` first. `cell_list` draws nothing for a hidden cell and adds the controls to a heading. `select_next`, `select_previous`, `select_last` and `advance_in_command_mode` skip hidden cells. `move_cell_up` and `move_cell_down` move a collapsed section whole. |
+| `crates/repl/src/notebook/notebook_ui.rs` | The two modules, three fields, the listeners in `render`, and `ItemOutline` in `act_as_type`. `render` calls `sync_sections` first. `cell_list` draws nothing for a hidden cell and one line for a folded one, and adds the controls to the others. `select_next`, `select_previous`, `select_last` and `advance_in_command_mode` skip hidden cells. `move_cell_up` and `move_cell_down` move a collapsed section whole. |
 | `crates/repl/src/notebook/cell.rs` | `CodeCell::has_error`. |
 | `crates/repl/Cargo.toml` | `outline` and `pulldown-cmark`. |
 | `crates/outline/src/outline.rs` | `ItemOutline`, a view an item can offer to the outline panel. |
 | `crates/outline_panel/src/outline_panel.rs` | The panel shows the active item's `ItemOutline`, if it has one, in place of its own list, and focuses it when opened. |
-| `assets/keymaps/default-{macos,linux,windows}.json` | Left, right and the heading search, in the notebook's command mode. |
+| `assets/keymaps/default-{macos,linux,windows}.json` | Left, right, the heading search and hiding a cell, in the notebook's command mode. |
 
 ## Details that are easy to break
 
@@ -48,7 +49,7 @@ Hooks in existing files, all marked `SUZURI:`:
 
 ## Limits
 
-- Collapsed sections are remembered only while the notebook is open.
+- Collapsed sections and hidden cells are remembered only while the notebook is open.
 - Deleting a collapsed heading deletes only the heading. Its cells stay.
 - A cell with several headings collapses as one, by its highest heading. The outline
   lists each of them, and choosing one goes to the top of the cell.
