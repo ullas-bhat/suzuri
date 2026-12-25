@@ -1,10 +1,14 @@
 # Copilot autocomplete in notebook code cells
 
 Branch: `notebook-copilot`. Based on Suzuri 0.9.0 (`be7fddaf78`).
-The code is two commits: "Request edit predictions in notebook code cells", and
-"Test notebook Copilot assignment without starting its server", which changes tests only.
+The code is three commits, oldest first:
 
-Status: compiles, and the tests listed below pass. Not yet tried in the running app.
+1. "Request edit predictions in notebook code cells"
+2. "Test notebook Copilot assignment without starting its server" (tests only)
+3. "Show Copilot as enabled in the status bar for notebooks"
+
+Status: the tests listed below pass, and suggestions were confirmed by hand in a running
+debug build on 2026-12-25.
 Building needs CMake. Without full Xcode, building the app also needs
 `--features gpui_platform/runtime_shaders`.
 
@@ -24,6 +28,9 @@ The change gives a cell a project that is used for predictions and nothing else.
 | `crates/zed/src/zed/edit_prediction_registry.rs` | `assign_edit_prediction_provider` calls `edit_prediction_project()` instead of `project()` for Copilot and for Zed's own predictions. Two new tests. |
 | `crates/repl/src/notebook/cell.rs` | `Cell::load` and `CodeCell::new` take the project. A code cell stores it, or turns predictions off when given `None`. |
 | `crates/repl/src/notebook/notebook_ui.rs` | `NotebookEditor::edit_prediction_project` returns `None` when `disable_ai` or `edit_predictions.disabled_globs` excludes the notebook. Used when a notebook opens and when a code cell is added. Two new tests. |
+| `crates/editor/src/edit_prediction.rs`, `editor.rs` | `ItemEditPredictions`, a small public type that says whether an item made of several editors gets predictions. |
+| `crates/repl/src/notebook/notebook_ui.rs` | `NotebookEditor` holds an `ItemEditPredictions` and returns it from `act_as_type`. One new test. |
+| `crates/edit_prediction_ui/src/edit_prediction_button.rs` | `set_active_pane_item` reads `ItemEditPredictions`, so the Copilot icon is not crossed out in a notebook. One new test. |
 | `crates/repl/src/notebook/notebook_ui/disk_sync.rs` | `load_cell` passes the project, so cells reloaded from disk keep Copilot. |
 
 ## Two details that are easy to break
@@ -43,17 +50,17 @@ The change gives a cell a project that is used for predictions and nothing else.
 ## Reapplying after a Suzuri update
 
 Merging Suzuri into a branch that has this commit keeps the change. To put it on a fresh
-copy of Suzuri instead, find the two commits and cherry-pick them, oldest first:
+copy of Suzuri instead, find the three commits and cherry-pick them, oldest first:
 
 ```sh
-git log --oneline --grep "notebook code cells" --grep "notebook Copilot assignment" notebook-copilot
-git cherry-pick <first commit> <second commit>
+git log --oneline --grep "notebook code cells" --grep "notebook Copilot assignment" --grep "status bar for notebooks" notebook-copilot
+git cherry-pick <first commit> <second commit> <third commit>
 ```
 
 On a conflict, use the table above to see what each file needs. Then run:
 
 ```sh
-cargo test -p repl suzuri_
+cargo test -p repl -p edit_prediction_ui --lib suzuri_
 cargo test -p zed --bin zed edit_prediction_registry
 ```
 
