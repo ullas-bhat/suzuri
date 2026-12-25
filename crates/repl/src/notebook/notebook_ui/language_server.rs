@@ -184,11 +184,14 @@ impl NotebookEditor {
             (buffer == target.buffer).then(|| (index, editor.clone()))
         });
         let editor = if let Some((index, editor)) = cell {
+            let was_hidden = self.is_cell_hidden(index) || self.is_cell_folded(index);
             self.selected_cell_index = index;
             self.notebook_mode = NotebookMode::Edit;
             window.focus(&editor.focus_handle(cx), cx);
+            // Opens the cell if it was hidden, now that it is the one being edited.
+            self.sync_sections(cx);
             let row = target.range.start.to_point(target.buffer.read(cx)).row;
-            self.reveal_row_in_cell(index, row, &editor, window, cx);
+            self.reveal_row_in_cell(index, row, was_hidden, &editor, window, cx);
             editor
         } else {
             let Some(workspace) = workspace::Workspace::for_window(window, cx) else {
@@ -222,11 +225,13 @@ impl NotebookEditor {
     }
 
     /// A cell's editor is as tall as its text, so scrolling to one of its rows is up to
-    /// the list of cells.
+    /// the list of cells. The list does not know the height of a cell that `was_hidden`
+    /// yet, so whether its row is in view cannot be told.
     fn reveal_row_in_cell(
         &mut self,
         index: usize,
         row: u32,
+        was_hidden: bool,
         editor: &Entity<Editor>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -243,7 +248,7 @@ impl NotebookEditor {
             let top = bounds.top() + row_offset;
             top >= viewport.top() && top + line_height * 3. <= viewport.bottom()
         });
-        if !is_visible {
+        if was_hidden || !is_visible {
             self.cell_list.scroll_to(gpui::ListOffset {
                 item_ix: index,
                 offset_in_item: (row_offset - viewport.size.height / 3.).max(px(0.)),
@@ -1327,6 +1332,49 @@ mod tests {
                 .head();
             assert_eq!(head, TextPoint::new(1, 4));
         });
+    }
+
+    #[gpui::test]
+    async fn suzuri_definition_in_a_hidden_cell_opens_that_cell(cx: &mut TestAppContext) {
+        let (_, notebook, server, cx) =
+            open_python_notebook(&["# A", "def f(): pass", "# B", "f()"], cx).await;
+        server.set_request_handler::<lsp::request::GotoDefinition, _, _>(|params, _| async move {
+            let uri = params.text_document_position_params.text_document.uri;
+            Ok(Some(lsp::GotoDefinitionResponse::Scalar(
+                // The headings are not part of the document.
+                lsp::Location::new(uri, lsp_range(0, 4, 5)),
+            )))
+        });
+        notebook.update_in(cx, |notebook, window, cx| {
+            for index in [0, 2] {
+                notebook.selected_cell_index = index;
+                notebook.change_cell_type(cell_commands::markdown_cell, window, cx);
+            }
+        });
+        cx.run_until_parked();
+
+        for hide_section in [true, false] {
+            notebook.update_in(cx, |notebook, window, cx| {
+                if hide_section {
+                    notebook.selected_cell_index = 0;
+                    notebook.collapse_section(&sections::CollapseSection, window, cx);
+                } else {
+                    notebook.selected_cell_index = 1;
+                    notebook.toggle_selected_cell_folded(&sections::ToggleCellHidden, window, cx);
+                }
+                notebook.selected_cell_index = 3;
+                assert!(notebook.is_cell_hidden(1) || notebook.is_cell_folded(1));
+            });
+            let navigated = cell_editor(&notebook, 3, cx).update_in(cx, |editor, window, cx| {
+                editor.go_to_definition(&Default::default(), window, cx)
+            });
+            navigated.await.unwrap();
+            cx.run_until_parked();
+            notebook.read_with(cx, |notebook, _| {
+                assert_eq!(notebook.selected_cell_index, 1);
+                assert!(!notebook.is_cell_hidden(1) && !notebook.is_cell_folded(1));
+            });
+        }
     }
 
     #[gpui::test]

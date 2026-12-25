@@ -53,6 +53,9 @@ cell's editor gets a provider that translates requests and answers this way.
   project's problem list shows a file that does not exist.
 - **Changes to the cells are noticed through `cx.observe_self`.** Code that adds, removes
   or moves cells must call `cx.notify()`, which all of it does now.
+- **A definition can be in a hidden cell or a collapsed section** (see
+  `notebook-headings.md`). `open_definition` calls `sync_sections` to open it, and always
+  scrolls, because the list does not know the height of a hidden cell.
 - **The two suggestion keys must come after the `NotebookEditor > Editor` block** in each
   keymap. That block binds Enter and Escape for cells, and the later binding wins.
 - **The Python environment belongs to the whole project.** Suzuri picks one when a Python
@@ -75,7 +78,7 @@ cell's editor gets a provider that translates requests and answers this way.
 
 On 2026-12-25:
 
-- The new tests (`language_server.rs`), all 114 `repl` tests and the 12 `editor` tests
+- The new tests (`language_server.rs`), all 129 `repl` tests and the 12 `editor` tests
   matching `definition` pass. Clippy is clean for `repl` and `editor`.
 - The installed basedpyright was given a made-up `.ipynb.42.py` path outside the app. It
   returned definitions, hover text, completions and automatic imports.
