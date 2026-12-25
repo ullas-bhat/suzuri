@@ -901,6 +901,21 @@ pub mod preview {
         );
     }
 
+    // SUZURI: here rather than in `typeset_preview`, which handles it, because
+    // the editor's context menu lists it and `typeset_preview` depends on the
+    // editor.
+    pub mod latex {
+        use gpui::actions;
+
+        actions!(
+            typeset_preview,
+            [
+                /// Scrolls the compiled PDF to the LaTeX line the cursor is on.
+                ShowInPdf,
+            ]
+        );
+    }
+
     pub mod svg {
         use gpui::actions;
 

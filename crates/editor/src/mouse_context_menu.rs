@@ -14,7 +14,8 @@ use text::PointUtf16;
 use workspace::OpenInTerminal;
 use zed_actions::agent::AddSelectionToThread;
 use zed_actions::preview::{
-    markdown::OpenPreview as OpenMarkdownPreview, svg::OpenPreview as OpenSvgPreview,
+    latex::ShowInPdf, markdown::OpenPreview as OpenMarkdownPreview,
+    svg::OpenPreview as OpenSvgPreview,
 };
 
 #[derive(Debug)]
@@ -220,6 +221,8 @@ pub fn deploy_context_menu(
         let evaluate_selection = window.is_action_available(&EvaluateSelectedText, cx);
         let run_to_cursor = window.is_action_available(&RunToCursor, cx);
         let format_selections = window.is_action_available(&FormatSelections, cx);
+        // SUZURI: only LaTeX files have a listener for this (`typeset_preview`).
+        let show_in_pdf = window.is_action_available(&ShowInPdf, cx);
         let disable_ai = DisableAiSettings::is_ai_disabled_for_buffer(
             editor.buffer.read(cx).as_singleton().as_ref(),
             cx,
@@ -310,6 +313,10 @@ pub fn deploy_context_menu(
                 })
                 .when(is_svg, |builder| {
                     builder.action("Open SVG Preview", Box::new(OpenSvgPreview))
+                })
+                // SUZURI: jump from LaTeX source to the PDF.
+                .when(show_in_pdf, |builder| {
+                    builder.action("Show in PDF", Box::new(ShowInPdf))
                 })
                 .action_disabled_when(
                     !has_reveal_target,

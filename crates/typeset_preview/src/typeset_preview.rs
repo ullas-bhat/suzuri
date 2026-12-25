@@ -27,6 +27,11 @@
 //! unannounced.
 //!
 //! Compile errors surface as a workspace toast holding the compiler's message.
+//!
+//! LaTeX compiles also write a SyncTeX file, which `synctex` uses to jump
+//! between a source line and its place in the PDF.
+
+mod synctex;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -34,7 +39,7 @@ use std::sync::{LazyLock, Mutex};
 
 use anyhow::{Context as _, Result, bail};
 use editor::{Editor, EditorEvent};
-use gpui::{App, AppContext as _, Context, Entity, Global, TaskExt as _, Window, actions};
+use gpui::{App, AppContext as _, Context, Entity, Global, Task, TaskExt as _, Window, actions};
 use settings::{LatexEngine, RegisterSetting, Settings as _};
 use util::ResultExt as _;
 
@@ -63,7 +68,7 @@ impl Downloader {
     }
 }
 use workspace::notifications::NotificationId;
-use workspace::{Toast, Workspace};
+use workspace::{ItemHandle, Toast, Workspace};
 
 /// Settings for live typeset preview.
 #[derive(Clone, Debug, Default, PartialEq, RegisterSetting)]
@@ -140,10 +145,11 @@ pub fn init(cx: &mut App) {
     .detach();
 
     // Recompile registered files whenever their editor saves.
-    cx.observe_new(|_editor: &mut Editor, window, cx: &mut Context<Editor>| {
+    cx.observe_new(|editor: &mut Editor, window, cx: &mut Context<Editor>| {
         if window.is_none() {
             return;
         }
+        synctex::register_editor(editor);
         cx.subscribe_self(|editor, event: &EditorEvent, cx| {
             if matches!(event, EditorEvent::Saved) {
                 let Some(path) = editor_file_path(editor, cx) else {
@@ -158,6 +164,8 @@ pub fn init(cx: &mut App) {
         .detach();
     })
     .detach();
+
+    synctex::init(cx);
 }
 
 fn editor_file_path(editor: &Editor, cx: &App) -> Option<PathBuf> {
@@ -324,14 +332,26 @@ fn open_pdf_in_split(
     if already_open {
         return;
     }
+    if let Some(open) = open_pdf_in_new_split(workspace, output, window, cx) {
+        open.detach_and_log_err(cx);
+    }
+}
 
+/// Splits the active pane and opens `output` on the right, leaving focus where
+/// it is. `None`, with a toast saying why, when the project does not contain it.
+fn open_pdf_in_new_split(
+    workspace: &mut Workspace,
+    output: &Path,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Option<Task<Result<Box<dyn ItemHandle>>>> {
     let Some(project_path) = workspace.project().read(cx).find_project_path(output, cx) else {
         show_toast(
             workspace,
             "Compiled PDF is outside the project, open it manually.",
             cx,
         );
-        return;
+        return None;
     };
     let pane = workspace.split_pane(
         workspace.active_pane().clone(),
@@ -339,9 +359,7 @@ fn open_pdf_in_split(
         window,
         cx,
     );
-    workspace
-        .open_path(project_path, Some(pane.downgrade()), false, window, cx)
-        .detach_and_log_err(cx);
+    Some(workspace.open_path(project_path, Some(pane.downgrade()), false, window, cx))
 }
 
 fn compile(path: PathBuf, workspace: Option<Entity<Workspace>>, cx: &mut App) {
@@ -747,14 +765,20 @@ fn latex_invocation(engine: &LatexEngine) -> (&str, Vec<String>) {
     // `-interaction=nonstopmode` without `-halt-on-error`: a run that keeps
     // going reports every missing file at once, so the package resolver
     // converges in far fewer rounds.
+    //
+    // `-synctex=1` writes `<name>.synctex.gz` beside the PDF, the map between
+    // source lines and page positions that the `synctex` module reads. All
+    // four programs take the option in this form.
+    let options = || vec!["-interaction=nonstopmode".into(), "-synctex=1".into()];
     match engine {
-        LatexEngine::Auto | LatexEngine::Latexmk => (
-            "latexmk",
-            vec!["-pdf".into(), "-interaction=nonstopmode".into()],
-        ),
-        LatexEngine::Pdflatex => ("pdflatex", vec!["-interaction=nonstopmode".into()]),
-        LatexEngine::Lualatex => ("lualatex", vec!["-interaction=nonstopmode".into()]),
-        LatexEngine::Xelatex => ("xelatex", vec!["-interaction=nonstopmode".into()]),
+        LatexEngine::Auto | LatexEngine::Latexmk => {
+            let mut arguments = options();
+            arguments.insert(0, "-pdf".into());
+            ("latexmk", arguments)
+        }
+        LatexEngine::Pdflatex => ("pdflatex", options()),
+        LatexEngine::Lualatex => ("lualatex", options()),
+        LatexEngine::Xelatex => ("xelatex", options()),
         LatexEngine::External { command, arguments } => {
             (command.as_str(), arguments.clone().unwrap_or_default())
         }
@@ -1199,6 +1223,13 @@ async fn compile_document(path: &Path, http: Downloader, engine: LatexEngine) ->
     // Only a TeX Live that Suzuri installed may be modified. A system one is
     // the user's, and installing into it would generally need root anyway.
     let managed = command.managed_texlive.clone();
+    // latexmk decides whether to run from the sources alone, so a PDF compiled
+    // before `-synctex=1` was passed counts as up to date and never gets its
+    // SyncTeX file. Forgetting the last run makes it compile once more.
+    let output = path.with_extension("pdf");
+    if output.exists() && !synctex::has_synctex_file(&output) {
+        clear_latexmk_state(&command);
+    }
     let mut run = run_once(&command).await?;
     for _ in 0..MAX_RESOLVE_ROUNDS {
         let mut missing = missing_files(&run.output);
@@ -1219,7 +1250,7 @@ async fn compile_document(path: &Path, http: Downloader, engine: LatexEngine) ->
         run = run_once(&command).await?;
     }
     if run.success {
-        Ok(path.with_extension("pdf"))
+        Ok(output)
     } else {
         bail!("{}", run.message())
     }
@@ -1579,6 +1610,25 @@ mod tests {
             assert!(
                 !arguments.iter().any(|a| a == "-halt-on-error"),
                 "{engine:?} should not halt on the first error"
+            );
+        }
+    }
+
+    /// Without this no engine writes the file that jumping between the source
+    /// and the PDF depends on.
+    #[test]
+    fn engines_write_a_synctex_file() {
+        for engine in [
+            LatexEngine::Auto,
+            LatexEngine::Latexmk,
+            LatexEngine::Pdflatex,
+            LatexEngine::Lualatex,
+            LatexEngine::Xelatex,
+        ] {
+            let (_, arguments) = latex_invocation(&engine);
+            assert!(
+                arguments.iter().any(|argument| argument == "-synctex=1"),
+                "{engine:?} should write a SyncTeX file"
             );
         }
     }

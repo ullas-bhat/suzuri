@@ -668,6 +668,14 @@
       "cmd-alt-0": "markdown::ClearHeading",
     },
   },
+  // SUZURI: jump from LaTeX source to the compiled PDF.
+  {
+    "context": "Editor && (extension == tex || extension == latex)",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-shift-v": "typeset_preview::ShowInPdf",
+    },
+  },
   {
     "context": "Editor && extension == svg",
     "use_key_equivalents": true,

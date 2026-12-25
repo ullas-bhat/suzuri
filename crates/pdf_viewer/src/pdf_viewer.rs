@@ -11,12 +11,14 @@ mod pdf_item;
 mod pdf_renderer;
 mod search;
 mod selection;
+mod source_sync;
 mod toolbar;
 
 use hayro::vello_cpu::color::palette::css::WHITE;
 
 pub use pdf_item::{PdfItem, is_pdf_path};
 pub use search::PdfSearchMatch;
+pub use source_sync::PageArea;
 pub use toolbar::PdfViewToolbarControls;
 
 use std::cell::RefCell;
@@ -109,6 +111,14 @@ actions!(
 
 pub enum PdfViewEvent {
     TitleChanged,
+    /// A Cmd-click on a page, away from any link: a request for the source of
+    /// that spot. In PDF points from the page's top-left corner.
+    SourceRequested {
+        /// Counted from 0.
+        page_index: usize,
+        x: f32,
+        y: f32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -156,6 +166,7 @@ pub struct PdfViewer {
     /// The link (page, index into that page's links) the left button went
     /// down on. A link opens only when the button comes back up on it too.
     pressed_link: Option<(usize, usize)>,
+    source_sync: source_sync::SourceSync,
     /// Find-in-document matches in document order, as the search bar last
     /// handed them over, and which of them is active.
     search_matches: Vec<PdfSearchMatch>,
@@ -302,6 +313,7 @@ impl PdfViewer {
             selection_end: None,
             is_selecting: false,
             pressed_link: None,
+            source_sync: Default::default(),
             search_matches: Vec::new(),
             active_search_match: None,
             page_input,
@@ -337,6 +349,7 @@ impl PdfViewer {
         self.text_layouts.clear();
         self.selection_start = None;
         self.selection_end = None;
+        self.clear_source_highlight();
         // A typeset preview recompiles while the search bar is open, and the
         // bar's matches point at glyphs of the document being replaced.
         self.invalidate_search_matches(cx);
@@ -1026,6 +1039,7 @@ impl PdfViewer {
             )
             .children(search_highlights)
             .children(highlights)
+            .children(self.source_highlight_for_page(index, scale, cx))
             .children(link_areas)
             // The outline is an overlay rather than a border on this div so
             // the page box keeps the exact size the rendered bitmap and the
@@ -1177,6 +1191,7 @@ impl Render for PdfViewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.display_scale = window.scale_factor();
         self.keep_reading_position_across_resize();
+        self.scroll_to_pending_area(window, cx);
         self.request_visible_pages(cx);
 
         let content = if let Some(error) = &self.render_error {
@@ -1383,6 +1398,7 @@ impl Item for PdfViewer {
                 f(workspace::item::ItemEvent::UpdateTab);
                 f(workspace::item::ItemEvent::UpdateBreadcrumbs);
             }
+            PdfViewEvent::SourceRequested { .. } => {}
         }
     }
 
@@ -1491,6 +1507,7 @@ impl Item for PdfViewer {
                 selection_end: None,
                 is_selecting: false,
                 pressed_link: None,
+                source_sync: Default::default(),
                 search_matches: Vec::new(),
                 active_search_match: None,
                 page_input,
@@ -2909,5 +2926,76 @@ mod navigation_tests {
         };
         press(find, &viewer, cx);
         assert!(*deployed.borrow(), "{find} should open the search bar");
+    }
+
+    fn secondary_click(position: Point<Pixels>, cx: &mut VisualTestContext) {
+        let modifiers = cx.update(|_, cx| Modifiers::secondary_key(cx));
+        cx.simulate_mouse_down(position, MouseButton::Left, modifiers);
+        cx.simulate_mouse_up(position, MouseButton::Left, modifiers);
+        cx.run_until_parked();
+    }
+
+    /// `typeset_preview` turns these requests into a jump to the LaTeX source.
+    #[gpui::test]
+    async fn command_click_asks_for_the_source_except_on_links(cx: &mut TestAppContext) {
+        let (viewer, cx, _dir) = open_linked_viewer(WEB_LINK, cx).await;
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.update(|_, cx| {
+            let requests = requests.clone();
+            cx.subscribe(&viewer, move |_, event: &PdfViewEvent, _| {
+                if let PdfViewEvent::SourceRequested { page_index, x, y } = event {
+                    requests.borrow_mut().push((*page_index, *x, *y));
+                }
+            })
+        });
+
+        let position = on_first_page(300.0, 200.0, cx);
+        click(position, cx);
+        assert!(requests.borrow().is_empty(), "a plain click stays a click");
+
+        secondary_click(position, cx);
+        let (page_index, x, y) = requests.borrow_mut().pop().expect("one request");
+        assert_eq!(page_index, 0);
+        assert!((x - 300.0).abs() < 2.0 && (y - 200.0).abs() < 2.0);
+
+        let link = on_first_page(100.0, 30.0, cx);
+        secondary_click(link, cx);
+        assert!(requests.borrow().is_empty(), "a link is followed instead");
+        assert_eq!(cx.opened_url().as_deref(), Some("https://openreview.net/"));
+    }
+
+    #[gpui::test]
+    async fn showing_an_area_scrolls_to_it_and_highlights_it_briefly(cx: &mut TestAppContext) {
+        let (viewer, cx, _dir) = open_viewer(cx).await;
+        assert_eq!(scroll_offset(&viewer, cx), px(0.0));
+        viewer.update(cx, |viewer, cx| {
+            viewer.show_area(
+                PageArea {
+                    page_index: 6,
+                    left: 100.0,
+                    top: 400.0,
+                    right: 300.0,
+                    bottom: 412.0,
+                },
+                cx,
+            );
+        });
+        redraw(&viewer, cx);
+
+        let view = viewer.read_with(cx, |viewer, _| viewer.scroll_handle.bounds());
+        let page = cx.debug_bounds("pdf-page-6").expect("page 7 is laid out");
+        let highlight = cx
+            .debug_bounds("pdf-source-highlight")
+            .expect("the area is highlighted");
+        assert!(view.contains(&highlight.center()), "scrolled into view");
+        let scale = f32::from(page.size.width) / 612.0;
+        let top = f32::from(highlight.top() - page.top()) / scale;
+        assert!((top - 400.0).abs() < 2.0, "highlighted at {top}");
+
+        cx.executor().advance_clock(Duration::from_secs(2));
+        redraw(&viewer, cx);
+        assert!(viewer.read_with(cx, |viewer, cx| {
+            viewer.source_highlight_for_page(6, 1.0, cx).is_none()
+        }));
     }
 }

@@ -357,6 +357,7 @@ impl PdfViewer {
         // Clicking the document leaves the page box, as it does in a browser.
         window.focus(&self.focus_handle, cx);
         self.pressed_link = self.link_at(event.position);
+        self.press_for_source(event.position, event.modifiers.secondary(cx));
 
         log::debug!(
             "pdf_viewer: mouse_down at ({:.0},{:.0})",
@@ -417,6 +418,7 @@ impl PdfViewer {
     ) {
         self.is_selecting = false;
         let pressed_link = self.pressed_link.take();
+        self.release_for_source(event, cx);
 
         if self.selection_start == self.selection_end {
             log::debug!("pdf_viewer: mouse_up — click without drag, clearing selection");

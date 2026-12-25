@@ -8,7 +8,7 @@ use theme::ActiveTheme as _;
 use workspace::searchable::{Direction, SearchEvent, SearchOptions, SearchToken, SearchableItem};
 
 use super::pdf_renderer::PageText;
-use super::{PAGE_CANVAS_MARGIN_PX, PdfViewer};
+use super::{PAGE_CANVAS_MARGIN_PX, PageArea, PdfViewer};
 
 /// One match of a find query: the glyphs it covers on a page, end exclusive.
 /// Matches never cross a page, since each page's text is searched on its own.
@@ -57,9 +57,6 @@ impl PdfViewer {
         Some((search_match.page, glyph.y - glyph.font_size))
     }
 
-    /// Scrolls a match into view, panning to it when zoomed in. A match
-    /// already on screen stays where it is, so stepping between matches on
-    /// one screen does not move the page under the reader.
     fn reveal_search_match(&mut self, search_match: &PdfSearchMatch, cx: &mut Context<Self>) {
         let Some(layout) = self.text_layouts.get(&search_match.page) else {
             return;
@@ -70,24 +67,34 @@ impl PdfViewer {
         ) else {
             return;
         };
+        let area = PageArea {
+            page_index: search_match.page,
+            left: first.x,
+            top: first.y - first.font_size,
+            right: last.x + last.width,
+            bottom: last.y + last.font_size * 0.3,
+        };
+        self.reveal_page_area(area, cx);
+    }
+
+    /// Scrolls part of a page into view, panning to it when zoomed in. An area
+    /// already on screen stays where it is, so stepping between matches on
+    /// one screen does not move the page under the reader.
+    pub(crate) fn reveal_page_area(&mut self, area: PageArea, cx: &mut Context<Self>) {
         let Some(page_width) = self
             .page_dimensions()
-            .get(search_match.page)
+            .get(area.page_index)
             .map(|dimensions| dimensions.width)
             .filter(|width| *width > 0.0)
         else {
             return;
         };
-        let top_points = first.y - first.font_size;
-        let bottom_points = last.y + last.font_size * 0.3;
-        let left_points = first.x;
-        let right_points = last.x + last.width;
 
         let bounds = self.scroll_handle.bounds();
         let viewport_width: f32 = bounds.size.width.into();
         let viewport_height: f32 = bounds.size.height.into();
         if viewport_width <= 0.0 || viewport_height <= 0.0 {
-            self.scroll_to_page_point(search_match.page, top_points.max(0.0), cx);
+            self.scroll_to_page_point(area.page_index, area.top.max(0.0), cx);
             return;
         }
         let fit_width = Self::page_fit_width(viewport_width);
@@ -96,10 +103,10 @@ impl PdfViewer {
         // canvas gutter, so that is where column positions sit relative to the
         // scroll position.
         let scroll_top = self.scroll_top();
-        let match_top = self.column_y_of(search_match.page, top_points, fit_width)
+        let match_top = self.column_y_of(area.page_index, area.top, fit_width)
             + PAGE_CANVAS_MARGIN_PX
             - scroll_top;
-        let match_bottom = self.column_y_of(search_match.page, bottom_points, fit_width)
+        let match_bottom = self.column_y_of(area.page_index, area.bottom, fit_width)
             + PAGE_CANVAS_MARGIN_PX
             - scroll_top;
         if match_top < 0.0 || match_bottom > viewport_height {
@@ -114,8 +121,8 @@ impl PdfViewer {
         let scale = fit_width / page_width * self.zoom_level;
         let page_left =
             (viewport_width - fit_width * self.zoom_level) / 2.0 + f32::from(self.pan_x);
-        let match_left = page_left + left_points * scale;
-        let match_right = page_left + right_points * scale;
+        let match_left = page_left + area.left * scale;
+        let match_right = page_left + area.right * scale;
         if match_left < 0.0 || match_right > viewport_width {
             self.pan_x += px(viewport_width / 2.0 - (match_left + match_right) / 2.0);
             self.clamp_pan();

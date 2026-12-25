@@ -20732,6 +20732,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "editor",
+ "fs",
  "futures 0.3.34",
  "github_releases",
  "gpui",
@@ -20739,12 +20740,16 @@ dependencies = [
  "language",
  "log",
  "paths",
+ "pdf_viewer",
  "project",
+ "serde_json",
  "settings",
  "sha2 0.10.9",
+ "tempfile",
  "util",
  "which",
  "workspace",
+ "zed_actions",
 ]
 
 [[package]]

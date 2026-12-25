@@ -1,6 +1,6 @@
 use crate::{
     Anchor, DisplayPoint, Editor, EditorSettings, EditorSnapshot, FindAllReferences,
-    GotoDefinitionKind, HighlightKey, Navigated, PointForPosition, SelectPhase,
+    GotoDefinitionKind, HighlightKey, Navigated, PointForPosition, SelectPhase, SelectionEffects,
     editor_settings::GoToDefinitionFallback, scroll::ScrollAmount,
 };
 use gpui::{
@@ -24,6 +24,7 @@ use util::{
     ResultExt, TryFutureExt as _, markdown::source_position_from_fragment, paths::PathWithPosition,
 };
 use workspace::pane::NavigationEntry;
+use zed_actions::preview::latex::ShowInPdf;
 
 #[derive(Clone, Action)]
 #[action(no_json, no_register)]
@@ -401,6 +402,23 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // SUZURI: begin. A Cmd-click in LaTeX source that is on no link or reference
+        // shows that spot in the PDF, the reverse of a Cmd-click in the PDF. Only LaTeX
+        // files have a listener for the action (`typeset_preview`).
+        let focus_handle = self.focus_handle(cx);
+        if links.is_empty() && window.is_action_available_in(&ShowInPdf, &focus_handle, cx) {
+            // The action works on the cursor's line, and a click past the end of a line
+            // has not moved the cursor there.
+            self.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+                selections.select_anchor_ranges([position..position])
+            });
+            // Deferred because the listener updates this editor.
+            window.defer(cx, move |window, cx| {
+                focus_handle.dispatch_action(&ShowInPdf, window, cx);
+            });
+            return;
+        }
+        // SUZURI: end
         if !split
             && self.lsp_data_enabled()
             && self.workspace().is_some()
