@@ -1709,6 +1709,21 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Editor>,
     ) -> Task<Result<Navigated>> {
+        // SUZURI: begin. See `Addon::open_definition`.
+        let first_target = definitions.iter().find_map(|link| match link {
+            HoverLink::Text(link) => Some(link.target.clone()),
+            _ => None,
+        });
+        if let Some(target) = first_target
+            && self
+                .addons
+                .values()
+                .any(|addon| addon.open_definition(&target, window, cx))
+        {
+            return Task::ready(Ok(Navigated::Yes));
+        }
+        // SUZURI: end
+
         // Separate out url and file links, we can only handle one of them at most or an arbitrary number of locations
         let mut first_url_or_file = None;
         let definitions: Vec<_> = definitions

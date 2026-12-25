@@ -39,6 +39,8 @@ mod cell_commands;
 
 // SUZURI: groups of cells that run together.
 pub(super) mod cell_groups;
+// SUZURI: completions, hovers and definitions in Python code cells.
+mod language_server;
 
 use nbformat::v4::CellId;
 use nbformat::v4::Metadata as NotebookMetadata;
@@ -124,6 +126,8 @@ pub struct NotebookEditor {
     // SUZURI: begin. See `disk_sync`.
     synced_contents: disk_sync::SyncedContents,
     cell_history: cell_history::CellHistory,
+    // See `language_server`.
+    cells_document: Option<Entity<language_server::CellsDocument>>,
     // For the status bar's edit prediction button.
     edit_predictions: Entity<editor::ItemEditPredictions>,
     // SUZURI: end
@@ -263,11 +267,13 @@ impl NotebookEditor {
             // SUZURI: begin. See `disk_sync`.
             synced_contents: disk_sync::SyncedContents::new(notebook_item.read(cx)),
             cell_history: Default::default(),
+            cells_document: None,
             edit_predictions: cx.new(|_| editor::ItemEditPredictions {
                 enabled: edit_prediction_project.is_some(),
             }),
         };
         editor.watch_buffer(window, cx);
+        editor.init_language_server(cx);
         // SUZURI: end
         editor.launch_default_kernel(window, cx);
         editor.refresh_language(cx);

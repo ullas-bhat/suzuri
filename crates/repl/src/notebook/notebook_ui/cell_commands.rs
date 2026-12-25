@@ -54,7 +54,7 @@ enum InsertPosition {
 }
 
 /// A code cell that has not run, with a new id.
-fn code_cell(metadata: CellMetadata, source: Vec<String>) -> nbformat::v4::Cell {
+pub(super) fn code_cell(metadata: CellMetadata, source: Vec<String>) -> nbformat::v4::Cell {
     nbformat::v4::Cell::Code {
         id: Uuid::new_v4().into(),
         metadata,
@@ -65,7 +65,7 @@ fn code_cell(metadata: CellMetadata, source: Vec<String>) -> nbformat::v4::Cell 
 }
 
 /// A markdown cell with a new id.
-fn markdown_cell(metadata: CellMetadata, source: Vec<String>) -> nbformat::v4::Cell {
+pub(super) fn markdown_cell(metadata: CellMetadata, source: Vec<String>) -> nbformat::v4::Cell {
     nbformat::v4::Cell::Markdown {
         id: Uuid::new_v4().into(),
         metadata,
@@ -201,7 +201,7 @@ impl NotebookEditor {
 
     /// Replaces the selected cell with one of another type, made by `new_cell` from the
     /// same metadata and source. It is one change that undo reverts.
-    fn change_cell_type(
+    pub(super) fn change_cell_type(
         &mut self,
         new_cell: fn(CellMetadata, Vec<String>) -> nbformat::v4::Cell,
         window: &mut Window,

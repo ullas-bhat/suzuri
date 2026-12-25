@@ -829,6 +829,12 @@ pub trait Addon: 'static {
         Vec::new()
     }
 
+    // SUZURI: Opens a definition found from this editor, and returns whether it did. For
+    // an editor that is part of an item, as a notebook's cell is.
+    fn open_definition(&self, _: &Location, _: &mut Window, _: &mut Context<Editor>) -> bool {
+        false
+    }
+
     fn extend_key_context(&self, _: &mut KeyContext, _: &App) {}
 
     fn render_buffer_header_controls(
