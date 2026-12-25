@@ -1,0 +1,50 @@
+# Interactive outputs in notebooks
+
+Branch: `notebook-interactive-outputs`. Based on `main` at `e53aa52448`, which is Suzuri
+0.9.0 plus the notebook Copilot change.
+
+Plotly figures, and HTML or JavaScript outputs that need a browser, run inside the
+notebook cell. macOS only: elsewhere outputs look as they did before.
+
+## How it works
+
+Each such output is a small web page in its own `WKWebView`. Suzuri's interface toolkit
+(GPUI) places it in the cell through its `NativeView` API, so it scrolls and clips with
+the notebook, and menus open over it. No new third-party dependency is used.
+
+## What changed
+
+| File | Change |
+| --- | --- |
+| `crates/web_output/` | New crate with all of the logic. `web_output.rs` is the output's element and its life cycle, `page.rs` builds the page and finds its files, `page.js` and `page.css` run in every page, `live_view_macos.rs` is the web view, `live_view_unsupported.rs` stands in for it elsewhere. |
+| `crates/repl/src/outputs/web.rs` | New. Decides which outputs get a web view. |
+| `crates/repl/src/notebook/notebook_ui/web_outputs.rs` | New. Tells outputs the notebook's directory, its Python, and whether the project is trusted. |
+| `crates/repl/src/outputs.rs` | A new `Output::Web` variant, its match arms, and a check at the top of `Output::new`. |
+| `crates/repl/src/notebook/cell.rs` | `CodeCell::output_views`. |
+| `crates/repl/src/notebook/notebook_ui.rs` | One call in `render_cell`, and the `mod web_outputs` line. |
+| `Cargo.toml`, `crates/repl/Cargo.toml` | The new crate. |
+
+Every change inside one of Suzuri's own files is marked with a `SUZURI:` comment.
+
+## Behavior worth knowing
+
+- **Which outputs.** Plotly's JSON always. HTML only if it has a tag from `WEB_TAGS` in
+  `page.rs`, such as `<script>`, `<svg>` or `<iframe>`, so pandas tables stay native.
+  JavaScript if the output has no other format Suzuri can draw.
+- **plotly.js** comes from the `plotly` package in the notebook's Python environment, so
+  its version matches the figure. Without one, it is loaded from Plotly's CDN.
+- **Files beside the notebook** can be used by relative address, for example
+  `<script src="plot.js">` or `fetch("data.json")`. Files outside its folder cannot.
+- **Trust.** Saved outputs run code when shown. In a project that is not trusted, each
+  one shows a "Show Output" button first.
+- **Scrolling** over a plot scrolls the notebook, unless the page uses the scroll.
+- **Web views are closed** when more than 12 are open, the one longest out of sight
+  first. It loads again when scrolled back to, so zoom and slider positions are lost.
+- **Saving an image** from Plotly's toolbar opens a save dialog.
+
+## Limits
+
+- Each output is a page of its own. JavaScript loaded by one cell is not available to
+  another, so put the library in the output that uses it.
+- Outputs that talk to Python from the page do not work: ipywidgets and `FigureWidget`.
+

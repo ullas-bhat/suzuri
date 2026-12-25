@@ -34,6 +34,8 @@ use super::{Cell, CellEvent, CellPosition, MarkdownCellEvent, RenderableCell};
 mod disk_sync;
 // SUZURI: undo and redo for moving, inserting and deleting cells.
 mod cell_history;
+// SUZURI: interactive outputs, shown in a web view.
+mod web_outputs;
 
 use nbformat::v4::CellId;
 use nbformat::v4::Metadata as NotebookMetadata;
@@ -1703,6 +1705,8 @@ impl NotebookEditor {
 
         match cell {
             Cell::Code(cell) => {
+                // SUZURI: see `web_outputs`.
+                self.prepare_web_outputs(cell, cx);
                 cell.update(cx, |cell, _cx| {
                     cell.set_selected(is_selected)
                         .set_cell_position(cell_position);

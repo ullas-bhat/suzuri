@@ -16531,6 +16531,7 @@ dependencies = [
  "ui",
  "util",
  "uuid",
+ "web_output",
  "workspace",
  "zed_actions",
 ]
@@ -22087,6 +22088,27 @@ dependencies = [
  "phf_codegen 0.14.0",
  "string_cache 0.11.0",
  "string_cache_codegen 0.11.2",
+]
+
+[[package]]
+name = "web_output"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "block2 0.6.2",
+ "futures 0.3.34",
+ "gpui",
+ "log",
+ "objc2 0.6.3",
+ "objc2-foundation 0.3.2",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "theme",
+ "ui",
+ "util",
 ]
 
 [[package]]
