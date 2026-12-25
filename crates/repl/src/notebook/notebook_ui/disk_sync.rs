@@ -282,7 +282,7 @@ impl NotebookEditor {
 
     /// Loads a cell with the subscriptions `NotebookEditor::new` gives the cells it
     /// creates, without which a reloaded cell's run button does nothing.
-    fn load_cell(
+    pub(super) fn load_cell(
         &mut self,
         cell: &nbformat::v4::Cell,
         window: &mut Window,

@@ -36,6 +36,11 @@ mod disk_sync;
 mod cell_history;
 // SUZURI: interactive outputs, shown in a web view.
 mod web_outputs;
+// SUZURI: the commands behind Jupyter's classic command-mode keys.
+mod cell_commands;
+
+// SUZURI: groups of cells that run together.
+pub(super) mod cell_groups;
 
 use nbformat::v4::CellId;
 use nbformat::v4::Metadata as NotebookMetadata;
@@ -378,6 +383,8 @@ impl NotebookEditor {
             match cell {
                 Cell::Code(code_cell) => {
                     code_cell.update(cx, |code_cell, cx| {
+                        // SUZURI: see `cell_groups`.
+                        code_cell.mark_run_groups_saved();
                         let editor = code_cell.editor();
                         editor.update(cx, |editor, cx| {
                             editor.buffer().update(cx, |buffer, cx| {
@@ -1352,6 +1359,8 @@ impl NotebookEditor {
                                 )),
                             ),
                     )
+                    // SUZURI: see `cell_groups`.
+                    .child(Self::button_group(window, cx).child(self.render_run_groups_menu(cx)))
                     .child(
                         Self::button_group(window, cx)
                             .child(
@@ -1711,7 +1720,8 @@ impl NotebookEditor {
                     cell.set_selected(is_selected)
                         .set_cell_position(cell_position);
                 });
-                cell.clone().into_any_element()
+                // SUZURI: the cell itself when it is in no group.
+                self.render_cell_with_run_groups(cell, cx)
             }
             Cell::Markdown(cell) => {
                 cell.update(cx, |cell, _cx| {
@@ -1733,6 +1743,12 @@ impl NotebookEditor {
 
 impl Render for NotebookEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // SUZURI: the notebook can get the focus without `enter_command_mode`, for example
+        // by a click beside a cell. No cell is being edited then, so its keys must work.
+        if self.focus_handle.is_focused(window) {
+            self.notebook_mode = NotebookMode::Command;
+        }
+
         let mut key_context = KeyContext::new_with_defaults(cx.platform_info().os);
         key_context.add("NotebookEditor");
         key_context.set(
@@ -1755,6 +1771,8 @@ impl Render for NotebookEditor {
                 this.capture_history_action(cell_history::HistoryDirection::Redo, window, cx)
             }))
             // SUZURI: end
+            // SUZURI: see `cell_commands`.
+            .map(|this| cell_commands::register_actions(this, cx))
             .on_action(cx.listener(|this, _: &OpenNotebook, window, cx| {
                 this.open_notebook(&OpenNotebook, window, cx)
             }))
@@ -1888,6 +1906,8 @@ impl Render for NotebookEditor {
             .on_action(
                 cx.listener(|this, action, window, cx| this.interrupt_kernel(action, window, cx)),
             )
+            // SUZURI: see `cell_groups`.
+            .map(|this| cell_groups::register_actions(this, cx))
             .child(
                 h_flex()
                     .flex_1()
