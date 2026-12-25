@@ -34,6 +34,8 @@ use super::{Cell, CellEvent, CellPosition, MarkdownCellEvent, RenderableCell};
 mod disk_sync;
 // SUZURI: undo and redo for moving, inserting and deleting cells.
 mod cell_history;
+// SUZURI: the commands behind Jupyter's classic command-mode keys.
+mod cell_commands;
 
 use nbformat::v4::CellId;
 use nbformat::v4::Metadata as NotebookMetadata;
@@ -1729,6 +1731,12 @@ impl NotebookEditor {
 
 impl Render for NotebookEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // SUZURI: the notebook can get the focus without `enter_command_mode`, for example
+        // by a click beside a cell. No cell is being edited then, so its keys must work.
+        if self.focus_handle.is_focused(window) {
+            self.notebook_mode = NotebookMode::Command;
+        }
+
         let mut key_context = KeyContext::new_with_defaults(cx.platform_info().os);
         key_context.add("NotebookEditor");
         key_context.set(
@@ -1751,6 +1759,8 @@ impl Render for NotebookEditor {
                 this.capture_history_action(cell_history::HistoryDirection::Redo, window, cx)
             }))
             // SUZURI: end
+            // SUZURI: see `cell_commands`.
+            .map(|this| cell_commands::register_actions(this, cx))
             .on_action(cx.listener(|this, _: &OpenNotebook, window, cx| {
                 this.open_notebook(&OpenNotebook, window, cx)
             }))

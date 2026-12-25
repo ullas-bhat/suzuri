@@ -1638,6 +1638,36 @@
       "escape": "notebook::EnterCommandMode",
     },
   },
+  // SUZURI: begin. Jupyter's classic command-mode keys. `!Editor` keeps them out of the
+  // kernel picker's query, which can be open in command mode.
+  {
+    "context": "NotebookEditor && notebook_mode == command && !Editor",
+    "bindings": {
+      "a": "notebook::InsertCellAbove",
+      "b": "notebook::InsertCellBelow",
+      "x": "notebook::CutCell",
+      "c": "notebook::CopyCell",
+      "v": "notebook::PasteCellBelow",
+      "shift-v": "notebook::PasteCellAbove",
+      "d d": "notebook::DeleteCell",
+      "z": "editor::Undo",
+      "shift-z": "editor::Redo",
+      "m": "notebook::ChangeCellToMarkdown",
+      "y": "notebook::ChangeCellToCode",
+      "j": "menu::SelectNext",
+      "k": "menu::SelectPrevious",
+      "i i": "notebook::InterruptKernel",
+      "0 0": "notebook::RestartKernel",
+    },
+  },
+  {
+    "context": "NotebookEditor || (NotebookEditor > Editor)",
+    "bindings": {
+      "ctrl-enter": "notebook::Run",
+      "alt-enter": "notebook::RunAndInsertBelow",
+    },
+  },
+  // SUZURI: end
   {
     "context": "GitBranchSelector || (GitBranchSelector > Picker > Editor)",
     "use_key_equivalents": true,
