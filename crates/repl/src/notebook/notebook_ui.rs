@@ -34,6 +34,10 @@ use super::{Cell, CellEvent, CellPosition, MarkdownCellEvent, RenderableCell};
 mod disk_sync;
 // SUZURI: undo and redo for moving, inserting and deleting cells.
 mod cell_history;
+// SUZURI: cells grouped by Markdown heading, for collapsing and running them together.
+mod sections;
+// SUZURI: the headings in the outline panel and in the `outline::Toggle` popup.
+mod heading_outline;
 
 use nbformat::v4::CellId;
 use nbformat::v4::Metadata as NotebookMetadata;
@@ -121,6 +125,11 @@ pub struct NotebookEditor {
     cell_history: cell_history::CellHistory,
     // For the status bar's edit prediction button.
     edit_predictions: Entity<editor::ItemEditPredictions>,
+    // See `sections` and `heading_outline`.
+    sections: sections::Sections,
+    heading_outline: Entity<heading_outline::NotebookOutline>,
+    // For the outline panel, which cannot read the headings from an editor.
+    item_outline: Entity<outline::ItemOutline>,
     // SUZURI: end
 }
 
@@ -237,6 +246,15 @@ impl NotebookEditor {
         let cell_list =
             ListState::new(cell_count, gpui::ListAlignment::Top, px(1000.)).measure_all();
 
+        // SUZURI: begin. See `heading_outline`.
+        let notebook = cx.weak_entity();
+        let heading_outline = cx.new(|cx| heading_outline::NotebookOutline::new(notebook, cx));
+        let item_outline = cx.new(|cx| outline::ItemOutline {
+            view: heading_outline.clone().into(),
+            focus_handle: heading_outline.focus_handle(cx),
+        });
+        // SUZURI: end
+
         let mut editor = Self {
             project,
             languages: languages.clone(),
@@ -261,6 +279,9 @@ impl NotebookEditor {
             edit_predictions: cx.new(|_| editor::ItemEditPredictions {
                 enabled: edit_prediction_project.is_some(),
             }),
+            sections: Default::default(),
+            heading_outline,
+            item_outline,
         };
         editor.watch_buffer(window, cx);
         // SUZURI: end
@@ -954,8 +975,14 @@ impl NotebookEditor {
         if count == 0 {
             return;
         }
-        if self.selected_cell_index < count - 1 {
-            self.selected_cell_index += 1;
+        // SUZURI: skip cells hidden under a collapsed heading.
+        let next = self.visible_cell_from(
+            self.selected_cell_index + 1,
+            sections::SectionDirection::Down,
+            cx,
+        );
+        if let Some(next) = next {
+            self.selected_cell_index = next;
             self.cell_list
                 .scroll_to_reveal_item(self.selected_cell_index);
         }
@@ -999,6 +1026,10 @@ impl NotebookEditor {
     fn move_cell_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // SUZURI: see `cell_history`.
         self.begin_cells_change(cx);
+        // SUZURI: a collapsed heading moves with its hidden cells.
+        if self.move_with_collapsed_section(sections::SectionDirection::Up, cx) {
+            return;
+        }
         println!("Move cell up triggered");
         if self.selected_cell_index > 0 {
             self.cell_order
@@ -1011,6 +1042,10 @@ impl NotebookEditor {
     fn move_cell_down(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // SUZURI: see `cell_history`.
         self.begin_cells_change(cx);
+        // SUZURI: a collapsed heading moves with its hidden cells.
+        if self.move_with_collapsed_section(sections::SectionDirection::Down, cx) {
+            return;
+        }
         println!("Move cell down triggered");
         if !self.cell_order.is_empty() && self.selected_cell_index < self.cell_order.len() - 1 {
             self.cell_order
@@ -1208,6 +1243,10 @@ impl NotebookEditor {
             } else {
                 index + 1
             };
+            // SUZURI: skip cells hidden under a collapsed heading.
+            let ix = self
+                .visible_cell_from(ix, sections::SectionDirection::Down, cx)
+                .unwrap_or(index);
             self.set_selected_index(ix, true, window, cx);
 
             if selection_mode == SelectionMode::SelectAndMove
@@ -1231,6 +1270,10 @@ impl NotebookEditor {
         if count > 0 {
             let index = self.selected_index();
             let ix = if index == 0 { 0 } else { index - 1 };
+            // SUZURI: skip cells hidden under a collapsed heading.
+            let ix = self
+                .visible_cell_from(ix, sections::SectionDirection::Up, cx)
+                .unwrap_or(index);
             self.set_selected_index(ix, true, window, cx);
 
             if selection_mode == SelectionMode::SelectAndMove
@@ -1264,7 +1307,11 @@ impl NotebookEditor {
     ) {
         let count = self.cell_count();
         if count > 0 {
-            self.set_selected_index(count - 1, true, window, cx);
+            // SUZURI: the last cell may be hidden under a collapsed heading.
+            let ix = self
+                .visible_cell_from(count - 1, sections::SectionDirection::Up, cx)
+                .unwrap_or(count - 1);
+            self.set_selected_index(ix, true, window, cx);
             cx.notify();
         }
     }
@@ -1627,9 +1674,14 @@ impl NotebookEditor {
             .child(
                 list(self.cell_list.clone(), move |index, window, cx| {
                     view.update(cx, |this, cx| {
+                        // A cell under a collapsed heading stays in the list, with no height.
+                        if this.is_cell_hidden(index) {
+                            return gpui::Empty.into_any_element();
+                        }
                         let cell_id = &this.cell_order[index];
                         let cell = this.cell_map.get(cell_id).unwrap();
-                        this.render_cell(index, cell, window, cx).into_any_element()
+                        let cell = this.render_cell(index, cell, window, cx).into_any_element();
+                        this.render_section_controls(index, cell, cx)
                     })
                 })
                 .size_full(),
@@ -1729,6 +1781,9 @@ impl NotebookEditor {
 
 impl Render for NotebookEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // SUZURI: before the list below asks which cells are hidden.
+        self.sync_sections(cx);
+
         let mut key_context = KeyContext::new_with_defaults(cx.platform_info().os);
         key_context.add("NotebookEditor");
         key_context.set(
@@ -1750,6 +1805,16 @@ impl Render for NotebookEditor {
             .capture_action(cx.listener(|this, _: &editor::actions::Redo, window, cx| {
                 this.capture_history_action(cell_history::HistoryDirection::Redo, window, cx)
             }))
+            // See `heading_outline` and `sections`.
+            .capture_action(cx.listener(
+                |this, _: &zed_actions::outline::ToggleOutline, window, cx| {
+                    cx.stop_propagation();
+                    this.toggle_heading_picker(window, cx);
+                },
+            ))
+            .on_action(cx.listener(Self::collapse_section))
+            .on_action(cx.listener(Self::expand_section))
+            .on_action(cx.listener(Self::run_selected_section))
             // SUZURI: end
             .on_action(cx.listener(|this, _: &OpenNotebook, window, cx| {
                 this.open_notebook(&OpenNotebook, window, cx)
@@ -2213,7 +2278,8 @@ impl Item for NotebookEditor {
         self.reload_from_disk(project, window, cx)
     }
 
-    // SUZURI: lets the status bar show whether the cells get edit predictions.
+    // SUZURI: lets the status bar show whether the cells get edit predictions, and the
+    // outline panel show the notebook's headings.
     fn act_as_type<'a>(
         &'a self,
         type_id: std::any::TypeId,
@@ -2224,6 +2290,8 @@ impl Item for NotebookEditor {
             Some(self_handle.clone().into())
         } else if type_id == std::any::TypeId::of::<editor::ItemEditPredictions>() {
             Some(self.edit_predictions.clone().into())
+        } else if type_id == std::any::TypeId::of::<outline::ItemOutline>() {
+            Some(self.item_outline.clone().into())
         } else {
             None
         }

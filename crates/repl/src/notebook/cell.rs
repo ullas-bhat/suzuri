@@ -900,6 +900,13 @@ impl CodeCell {
             .collect()
     }
 
+    // SUZURI: a collapsed section reports errors in the cells it hides.
+    pub(super) fn has_error(&self) -> bool {
+        self.outputs
+            .iter()
+            .any(|output| matches!(output.serialized, nbformat::v4::Output::Error(_)))
+    }
+
     pub fn has_outputs(&self) -> bool {
         !self.outputs.is_empty()
     }

@@ -46,6 +46,10 @@ markdown_live_preview.workspace = true
 menu.workspace = true
 multi_buffer.workspace = true
 nbformat.workspace = true
+# SUZURI: begin. The notebook outline, built from Markdown headings.
+outline.workspace = true
+pulldown-cmark.workspace = true
+# SUZURI: end
 project.workspace = true
 regex.workspace = true
 remote.workspace = true

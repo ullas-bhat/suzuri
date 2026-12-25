@@ -148,6 +148,9 @@ pub struct OutlinePanel {
     default_depth_applied_buffers: HashSet<BufferId>,
     outline_children_cache: HashMap<BufferId, OutlineChildren>,
     hide_symbols_override: Option<bool>,
+    // SUZURI: the active item's own outline, for items such as notebooks that are not a
+    // single editor. While set, the panel shows it in place of everything else.
+    item_outline: Option<Entity<outline::ItemOutline>>,
 }
 
 #[derive(Debug)]
@@ -1094,6 +1097,8 @@ impl OutlinePanel {
                 window,
                 move |outline_panel, workspace, event, window, cx| {
                     if let workspace::Event::ActiveItemChanged = event {
+                        // SUZURI: see `item_outline`.
+                        outline_panel.item_outline = workspace_item_outline(workspace.read(cx), cx);
                         if let Some((new_active_item, new_active_editor)) =
                             workspace_active_editor(workspace.read(cx), cx)
                         {
@@ -1291,6 +1296,8 @@ impl OutlinePanel {
                 ],
                 outline_children_cache: HashMap::default(),
                 hide_symbols_override: None,
+                // SUZURI: see the field.
+                item_outline: workspace_item_outline(workspace, cx),
             };
             if let Some((item, editor)) = workspace_active_editor(workspace, cx) {
                 outline_panel.replace_active_editor(item, editor, window, cx);
@@ -5578,6 +5585,13 @@ impl OutlinePanel {
     }
 }
 
+// SUZURI: see `OutlinePanel::item_outline`.
+fn workspace_item_outline(workspace: &Workspace, cx: &App) -> Option<Entity<outline::ItemOutline>> {
+    workspace
+        .active_item(cx)?
+        .act_as::<outline::ItemOutline>(cx)
+}
+
 fn workspace_active_editor(
     workspace: &Workspace,
     cx: &App,
@@ -5604,6 +5618,10 @@ fn file_name(path: &Path) -> String {
 
 impl Panel for OutlinePanel {
     fn activation_focus_handle(&self, cx: &App) -> FocusHandle {
+        // SUZURI: the filter editor is not drawn while an item's own outline is.
+        if let Some(outline) = &self.item_outline {
+            return outline.read(cx).focus_handle.clone();
+        }
         self.filter_editor.focus_handle(cx)
     }
 
@@ -5720,6 +5738,16 @@ impl EventEmitter<PanelEvent> for OutlinePanel {}
 
 impl Render for OutlinePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // SUZURI: see `item_outline`.
+        if let Some(outline) = &self.item_outline {
+            return v_flex()
+                .id("outline-panel")
+                .size_full()
+                .overflow_hidden()
+                .track_focus(&self.focus_handle)
+                .child(outline.read(cx).view.clone());
+        }
+
         let (is_local, is_via_ssh) = self.project.read_with(cx, |project, _| {
             (project.is_local(), project.is_via_remote_server())
         });
