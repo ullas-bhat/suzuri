@@ -1,7 +1,7 @@
 # Python language support in notebook code cells
 
-Branch: `notebook-python-lsp`. Based on `main` at `e53aa52448`, which has the notebook
-Copilot change.
+Branch: `notebook-python-lsp`. Based on `main` at `8c24a87f5b`, which has the notebook
+Copilot, Jupyter keys and execute group changes.
 
 Status: see "What was checked" below.
 
@@ -33,6 +33,7 @@ cell's editor gets a provider that translates requests and answers this way.
 | `crates/repl/src/notebook/notebook_ui.rs` | `mod language_server`, the `cells_document` field, and one `init_language_server` call in `new`. |
 | `crates/editor/src/editor.rs` | New method `Addon::open_definition`, which does nothing by default. |
 | `crates/editor/src/navigation.rs` | `navigate_to_hover_links` offers the first definition to the editor's addons before opening it. Without this, a definition in another cell opens in a new tab. |
+| `crates/repl/src/notebook/notebook_ui/cell_commands.rs` | Three functions made `pub(super)`, for a test here. |
 | `crates/repl/Cargo.toml`, `Cargo.lock` | The `lsp` dependency. |
 
 ## Details that are easy to break
@@ -69,11 +70,11 @@ cell's editor gets a provider that translates requests and answers this way.
 
 On 2026-12-25:
 
-- The new tests (`language_server.rs`), all 99 `repl` tests and the 12 `editor` tests
+- The new tests (`language_server.rs`), all 112 `repl` tests and the 12 `editor` tests
   matching `definition` pass. Clippy is clean for `repl` and `editor`.
 - The installed basedpyright was given a made-up `.ipynb.42.py` path outside the app. It
   returned definitions, hover text, completions and automatic imports.
-- The app builds. Trying it by hand is still to do; use the sample below.
+- The app built before the Jupyter keys and execute groups were brought in. Trying it by hand is still to do; use the sample below.
 - Choosing the kernel's environment has no automated test.
 
 To try it by hand, open `fork-notes/notebook-python-lsp-sample` as a folder in the app,
@@ -86,7 +87,7 @@ Merging Suzuri into a branch that has this change keeps it. To put it on a fresh
 Suzuri instead, find the commits and cherry-pick them, oldest first:
 
 ```sh
-git log --oneline --reverse e53aa52448..notebook-python-lsp
+git log --oneline --reverse 8c24a87f5b..notebook-python-lsp
 git cherry-pick <first commit> <next commit>
 ```
 
