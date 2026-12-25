@@ -22,6 +22,8 @@ use crate::{
     outputs::{Output, plain, plain::TerminalOutput, user_error::ErrorView},
     repl_settings::ReplSettings,
 };
+// SUZURI: see `cell_groups`.
+use super::notebook_ui::cell_groups::{self, RunGroup, RunGroups};
 
 #[derive(Copy, Clone, PartialEq, PartialOrd)]
 pub enum CellPosition {
@@ -753,6 +755,8 @@ pub struct CodeCell {
     execution_start_time: Option<Instant>,
     execution_duration: Option<Duration>,
     is_executing: bool,
+    // SUZURI: the run groups the file has for this cell, to tell when they are unsaved.
+    saved_run_groups: RunGroups,
 }
 
 impl EventEmitter<CellEvent> for CodeCell {}
@@ -833,6 +837,8 @@ impl CodeCell {
         let (execution_count, outputs) = cell_source.into_outputs();
 
         Self {
+            // SUZURI: set before `metadata` moves into the cell.
+            saved_run_groups: RunGroups::of(&metadata),
             id,
             metadata,
             execution_count,
@@ -848,6 +854,21 @@ impl CodeCell {
             _reparse_task: reparse_task,
         }
     }
+
+    // SUZURI: begin. Run groups live in the cell's metadata; see `cell_groups`.
+    pub(super) fn run_groups(&self) -> RunGroups {
+        RunGroups::of(&self.metadata)
+    }
+
+    pub(super) fn toggle_run_group(&mut self, group: RunGroup, cx: &mut Context<Self>) {
+        cell_groups::toggle_run_group(&mut self.metadata, group);
+        cx.notify();
+    }
+
+    pub(super) fn mark_run_groups_saved(&mut self) {
+        self.saved_run_groups = self.run_groups();
+    }
+    // SUZURI: end
 
     pub fn set_language(&mut self, language: Option<Arc<Language>>, cx: &mut Context<Self>) {
         self.editor.update(cx, |editor, cx| {
@@ -875,7 +896,9 @@ impl CodeCell {
     }
 
     pub fn is_dirty(&self, cx: &App) -> bool {
+        // SUZURI: the second condition; see `cell_groups`.
         self.editor.read(cx).buffer().read(cx).is_dirty(cx)
+            || self.run_groups() != self.saved_run_groups
     }
 
     pub fn to_nbformat_cell(&self, cx: &App) -> nbformat::v4::Cell {

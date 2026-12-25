@@ -1707,6 +1707,21 @@
       "up": "menu::SelectPrevious",
     },
   },
+  // SUZURI: begin. Run groups: G and a number puts the cell in that group or takes it
+  // out, R and a number runs the group. `!Editor` keeps the keys out of the kernel
+  // picker's query, which can be open in command mode.
+  {
+    "context": "NotebookEditor && notebook_mode == command && !Editor",
+    "bindings": {
+      "g 1": "notebook::ToggleCellInRunGroup1",
+      "g 2": "notebook::ToggleCellInRunGroup2",
+      "g 3": "notebook::ToggleCellInRunGroup3",
+      "r 1": "notebook::ExecuteRunGroup1",
+      "r 2": "notebook::ExecuteRunGroup2",
+      "r 3": "notebook::ExecuteRunGroup3",
+    },
+  },
+  // SUZURI: end
   {
     "context": "NotebookEditor > Editor",
     "bindings": {
