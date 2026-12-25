@@ -1,7 +1,8 @@
 # Notebook headings: outline, collapsing, running a section, hiding a cell
 
 Branch: `notebook-headings`. Based on the fork's `main` at `e53aa52448`, which is Suzuri
-0.9.0 plus the Copilot change (`notebook-copilot.md`).
+0.9.0 plus the Copilot change (`notebook-copilot.md`). The Jupyter keys and execute groups
+were merged in later, and this works with or without them.
 
 A section is the cells under a Markdown heading, up to the next heading of the same or a
 higher level, so it includes subheadings.
@@ -43,6 +44,8 @@ Hooks in existing files, all marked `SUZURI:`:
 - The selected cell is never hidden. `sync_sections` expands whatever hides it, so new
   code can select any cell without checking. Code that steps through cells should use
   `visible_cell_from`, or it will expand sections as it goes.
+- In `render`, `sync_sections` runs after `notebook_mode` is set, because a hidden cell
+  opens when the mode is edit.
 - Collapsing must not touch `cell_order` or `cell_map`. Saving, Run All and undo use them.
 - The outline panel must not hold a strong handle to the notebook. That would keep a
   closed notebook's kernel running.
@@ -53,6 +56,7 @@ Hooks in existing files, all marked `SUZURI:`:
 - Deleting a collapsed heading deletes only the heading. Its cells stay.
 - A cell with several headings collapses as one, by its highest heading. The outline
   lists each of them, and choosing one goes to the top of the cell.
+- A cell hidden by itself does not show which run groups it is in.
 - Headings written as HTML (`<h1>`) are not recognised.
 
 ## Reapplying after a Suzuri update
@@ -61,7 +65,7 @@ Merging Suzuri into a branch that has this work keeps it. To put it on a fresh c
 apply the Copilot change first, then cherry-pick this branch's commits, oldest first:
 
 ```sh
-git log --oneline --reverse e53aa52448..notebook-headings
+git log --oneline --reverse --first-parent --no-merges e53aa52448..notebook-headings
 ```
 
 On a conflict, copy the two new files over as they are and redo the hooks from the table.
