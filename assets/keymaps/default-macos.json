@@ -1830,6 +1830,16 @@
       "escape": "notebook::EnterCommandMode",
     },
   },
+  // SUZURI: begin. The block above would otherwise take these from a cell's completions
+  // menu, so that enter adds a line and escape leaves the cell.
+  {
+    "context": "NotebookEditor > Editor && showing_completions",
+    "bindings": {
+      "enter": "editor::ConfirmCompletion",
+      "escape": "editor::Cancel",
+    },
+  },
+  // SUZURI: end
   // SUZURI: begin. Jupyter's classic command-mode keys. `!Editor` keeps them out of the
   // kernel picker's query, which can be open in command mode.
   {

@@ -485,4 +485,25 @@ mod tests {
             }
         });
     }
+
+    #[gpui::test]
+    fn test_completions_menu_keeps_enter_and_escape(cx: &mut TestAppContext) {
+        let menu_open = &[
+            "Workspace",
+            "NotebookEditor notebook_mode=edit",
+            "Editor menu showing_completions",
+        ];
+        cx.update(|cx| {
+            for (keys, in_menu, in_cell) in [
+                ("enter", "editor::ConfirmCompletion", "editor::Newline"),
+                ("escape", "editor::Cancel", "notebook::EnterCommandMode"),
+            ] {
+                assert_eq!(default_actions(keys, menu_open, cx), [Some(in_menu); 3]);
+                assert_eq!(
+                    default_actions(keys, EDITING_A_CELL, cx),
+                    [Some(in_cell); 3]
+                );
+            }
+        });
+    }
 }

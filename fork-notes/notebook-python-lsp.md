@@ -33,7 +33,8 @@ cell's editor gets a provider that translates requests and answers this way.
 | `crates/repl/src/notebook/notebook_ui.rs` | `mod language_server`, the `cells_document` field, and one `init_language_server` call in `new`. |
 | `crates/editor/src/editor.rs` | New method `Addon::open_definition`, which does nothing by default. |
 | `crates/editor/src/navigation.rs` | `navigate_to_hover_links` offers the first definition to the editor's addons before opening it. Without this, a definition in another cell opens in a new tab. |
-| `crates/repl/src/notebook/notebook_ui/cell_commands.rs` | Three functions made `pub(super)`, for a test here. |
+| `assets/keymaps/default-*.json` | Enter accepts a suggestion and Escape closes the list, in all three files. |
+| `crates/repl/src/notebook/notebook_ui/cell_commands.rs` | Three functions made `pub(super)`, for a test in `language_server.rs`, and a test of those two keys. |
 | `crates/repl/Cargo.toml`, `Cargo.lock` | The `lsp` dependency. |
 
 ## Details that are easy to break
@@ -49,6 +50,8 @@ cell's editor gets a provider that translates requests and answers this way.
   project's problem list shows a file that does not exist.
 - **Changes to the cells are noticed through `cx.observe_self`.** Code that adds, removes
   or moves cells must call `cx.notify()`, which all of it does now.
+- **The two suggestion keys must come after the `NotebookEditor > Editor` block** in each
+  keymap. That block binds Enter and Escape for cells, and the later binding wins.
 - **The Python environment belongs to the whole project.** Suzuri picks one when a Python
   file is first shown, which never happens for a notebook. The notebook therefore picks
   the kernel's environment, but only if nothing else has picked one. It never replaces a
