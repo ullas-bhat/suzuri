@@ -73,11 +73,12 @@ cell's editor gets a provider that translates requests and answers this way.
 
 On 2026-12-25:
 
-- The new tests (`language_server.rs`), all 112 `repl` tests and the 12 `editor` tests
+- The new tests (`language_server.rs`), all 114 `repl` tests and the 12 `editor` tests
   matching `definition` pass. Clippy is clean for `repl` and `editor`.
 - The installed basedpyright was given a made-up `.ipynb.42.py` path outside the app. It
   returned definitions, hover text, completions and automatic imports.
-- The app built before the Jupyter keys and execute groups were brought in. Trying it by hand is still to do; use the sample below.
+- Ullas confirmed in the running app that the language server answers in cells. They found
+  that Enter did not accept a suggestion, which is fixed.
 - Choosing the kernel's environment has no automated test.
 
 To try it by hand, open `fork-notes/notebook-python-lsp-sample` as a folder in the app,
@@ -90,7 +91,7 @@ Merging Suzuri into a branch that has this change keeps it. To put it on a fresh
 Suzuri instead, find the commits and cherry-pick them, oldest first:
 
 ```sh
-git log --oneline --reverse 8c24a87f5b..notebook-python-lsp
+git log --oneline --reverse --first-parent --no-merges 8c24a87f5b..notebook-python-lsp
 git cherry-pick <first commit> <next commit>
 ```
 
