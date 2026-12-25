@@ -731,6 +731,14 @@ impl NotebookEditor {
         let has_code = !self.section_code_cells(section.clone()).is_empty();
         let group = SharedString::from(format!("notebook-section-{index}"));
         let top = Self::controls_top(index, cx);
+        // The color behind the gutter: the notebook's background, under the selection's
+        // color when the cell is selected (`RenderableCell::selected_bg_color`).
+        let colors = cx.theme().colors();
+        let gutter_background = if index == self.selected_cell_index {
+            colors.background.blend(colors.element_hover.opacity(0.5))
+        } else {
+            colors.background
+        };
 
         let chevron = IconButton::new(
             ("toggle-section", index),
@@ -769,7 +777,7 @@ impl NotebookEditor {
                             .w(px(GUTTER_WIDTH))
                             .justify_center()
                             // Hides the gutter's line behind the icon.
-                            .bg(cx.theme().colors().editor_background)
+                            .bg(gutter_background)
                             .child(chevron),
                     )
                     .when(has_code && !collapsed, |this| {

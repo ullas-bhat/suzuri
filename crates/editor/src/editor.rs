@@ -11794,7 +11794,9 @@ impl Editor {
         }
     }
 
-    fn create_style(&self, cx: &App) -> EditorStyle {
+    // SUZURI: public so that a notebook's Markdown cell can draw its editor in this style with
+    // another background (`MarkdownCell::render` in `repl`).
+    pub fn create_style(&self, cx: &App) -> EditorStyle {
         let settings = ThemeSettings::get_global(cx);
 
         let mut text_style = match self.mode {

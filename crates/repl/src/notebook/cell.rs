@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use editor::{Editor, EditorMode, MultiBuffer, SizingBehavior};
+use editor::{Editor, EditorElement, EditorMode, MultiBuffer, SizingBehavior};
 use futures::{StreamExt as _, future::Shared};
 use gpui::{
     App, Entity, EventEmitter, Focusable, Hsla, InteractiveElement, RetainAllImageCache,
@@ -673,6 +673,23 @@ impl Render for MarkdownCell {
         // tables, citations) instead of the subset the `markdown` crate knows.
         if self.editing || markdown_live_preview::is_live_preview_enabled(self.editor.read(cx), cx)
         {
+            // SUZURI: begin. At rest the cell has no background of its own, so the notebook's
+            // shows through and only code cells stand out as boxes. It is boxed while it is
+            // being edited, and while it is empty, when nothing else would show where it is.
+            let boxed = self.editing || self.editor.read(cx).is_empty(cx);
+            let colors = cx.theme().colors();
+            let (background, border) = if boxed {
+                (colors.editor_background, colors.border)
+            } else {
+                (gpui::transparent_black(), gpui::transparent_black())
+            };
+            // An editor paints its own background, so the one around it is not enough. The
+            // element is built here, instead of using the editor as a view, to change that.
+            // The style is made anew each time because it holds the theme's colors.
+            let mut editor_style = self.editor.read(cx).create_style(cx);
+            editor_style.background = background;
+            // SUZURI: end
+
             return v_flex()
                 .size_full()
                 .children(self.cell_position_spacer(true, window, cx))
@@ -689,9 +706,14 @@ impl Render for MarkdownCell {
                             div()
                                 .flex_1()
                                 .p_3()
-                                .bg(cx.theme().colors().editor_background)
+                                // SUZURI: `background` and `border` are chosen above. The
+                                // border is always there, so that the text does not move
+                                // when editing starts.
+                                .bg(background)
+                                .border_1()
+                                .border_color(border)
                                 .rounded_sm()
-                                .child(self.editor.clone())
+                                .child(EditorElement::new(&self.editor, editor_style))
                                 .on_mouse_down(
                                     gpui::MouseButton::Left,
                                     cx.listener(|_this, _event, _window, _cx| {
@@ -1773,6 +1795,59 @@ mod tests {
         cx.run_until_parked();
         assert!(!cell.read_with(cx, |cell, _| cell.is_editing()));
         assert_eq!(display_text(cx), rendered);
+    }
+
+    // Reads the style back from the editor, which keeps the one it was last drawn with.
+    #[gpui::test]
+    fn suzuri_markdown_cell_is_boxed_only_while_edited_or_empty(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(markdown_live_preview::init);
+
+        let languages = Arc::new(LanguageRegistry::test(cx.executor()));
+        languages.add(languages::markdown_lang());
+        languages.add(Arc::new(markdown_inline_lang()));
+
+        let (cell, cx) = cx.add_window_view(|window, cx| {
+            MarkdownCell::new(
+                uuid::Uuid::new_v4().into(),
+                empty_metadata(),
+                "Some text".to_string(),
+                languages,
+                window,
+                cx,
+            )
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let editor = cell.read_with(cx, |cell, _| cell.editor.clone());
+        let drawn_background = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+            editor.update(cx, |editor, cx| editor.style(cx).background)
+        };
+        let box_background = cx.update(|_, cx| cx.theme().colors().editor_background);
+
+        assert!(
+            drawn_background(cx).is_transparent(),
+            "the notebook's background shows through a cell at rest"
+        );
+
+        // Selecting the cell must not box it: the selection's color shows through instead.
+        cell.update(cx, |cell, cx| {
+            cell.set_selected(true);
+            cx.notify();
+        });
+        assert!(drawn_background(cx).is_transparent());
+
+        cx.update(|window, cx| window.focus(&editor.focus_handle(cx), cx));
+        assert_eq!(drawn_background(cx), box_background);
+
+        cx.update(|window, cx| window.blur(cx));
+        assert!(drawn_background(cx).is_transparent());
+
+        editor.update_in(cx, |editor, window, cx| editor.set_text("", window, cx));
+        assert_eq!(drawn_background(cx), box_background);
     }
     // SUZURI: end
 
