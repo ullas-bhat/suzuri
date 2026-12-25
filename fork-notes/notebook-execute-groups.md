@@ -2,7 +2,8 @@
 
 Branch: `notebook-execute-groups`. Based on the fork's `main` at `e53aa52448`
 (Suzuri 0.9.0 plus Copilot in notebook cells). It does not need `notebook-keybindings`.
-The code is one commit, "Add run groups to notebooks".
+The code is two commits, oldest first: "Add run groups to notebooks" and "Test the default
+run group keys" (tests only).
 
 ## How it works
 
@@ -52,8 +53,8 @@ uses, so groups made in either app show up in the other. Other Jupyter apps igno
 Merging Suzuri into a branch that has this commit keeps the change. For a fresh copy:
 
 ```sh
-git log --oneline --grep "run groups to notebooks" notebook-execute-groups
-git cherry-pick <commit>
+git log --oneline --grep "run groups to notebooks" --grep "default run group keys" notebook-execute-groups
+git cherry-pick <first commit> <second commit>
 ```
 
 On a conflict, use the table above, then run:
