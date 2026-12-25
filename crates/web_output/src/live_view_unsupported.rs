@@ -13,7 +13,12 @@ pub fn can_create() -> bool {
 }
 
 impl LiveView {
-    pub fn new(_: Page, _: UnboundedSender<PageEvent>, _: &mut Window, _: &mut App) -> Result<Self> {
+    pub fn new(
+        _: Page,
+        _: UnboundedSender<PageEvent>,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Result<Self> {
         bail!("this platform cannot show web views in a window")
     }
 

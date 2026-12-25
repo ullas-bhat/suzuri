@@ -7,8 +7,7 @@ use block2::{Block, DynBlock};
 use futures::channel::mpsc::UnboundedSender;
 use gpui::{App, Hsla, IntoElement, NativeView, Window};
 use objc2::{
-    DefinedClass as _, MainThreadMarker, MainThreadOnly, class, define_class,
-    msg_send,
+    DefinedClass as _, MainThreadMarker, MainThreadOnly, class, define_class, msg_send,
     rc::{Allocated, Retained},
     runtime::{AnyObject, NSObject},
 };
@@ -213,8 +212,7 @@ impl LiveView {
         // above, called on the main thread. The new web view is in no view hierarchy,
         // and nothing but GPUI moves it afterwards.
         let (native_view, web_view) = unsafe {
-            let configuration: Retained<AnyObject> =
-                msg_send![class!(WKWebViewConfiguration), new];
+            let configuration: Retained<AnyObject> = msg_send![class!(WKWebViewConfiguration), new];
             let _: () = msg_send![&*configuration, setWebsiteDataStore: &*data_store()];
             let _: () = msg_send![
                 &*configuration,
@@ -222,11 +220,9 @@ impl LiveView {
                 forURLScheme: &*NSString::from_str(SCHEME)
             ];
             let preferences: Retained<AnyObject> = msg_send![&*configuration, preferences];
-            let _: () =
-                msg_send![&*preferences, setJavaScriptCanOpenWindowsAutomatically: false];
+            let _: () = msg_send![&*preferences, setJavaScriptCanOpenWindowsAutomatically: false];
 
-            let controller: Retained<AnyObject> =
-                msg_send![&*configuration, userContentController];
+            let controller: Retained<AnyObject> = msg_send![&*configuration, userContentController];
             const AT_DOCUMENT_START: isize = 0;
             let script: Allocated<AnyObject> = msg_send![class!(WKUserScript), alloc];
             let script: Retained<AnyObject> = msg_send![
@@ -298,8 +294,7 @@ impl Drop for LiveView {
         unsafe {
             let _: () = msg_send![&*self.web_view, stopLoading];
             let configuration: Retained<AnyObject> = msg_send![&*self.web_view, configuration];
-            let controller: Retained<AnyObject> =
-                msg_send![&*configuration, userContentController];
+            let controller: Retained<AnyObject> = msg_send![&*configuration, userContentController];
             let _: () = msg_send![&*controller, removeAllScriptMessageHandlers];
         }
     }

@@ -74,11 +74,19 @@ impl Default for OutputContext {
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum PageEvent {
-    Height { height: f32 },
+    Height {
+        height: f32,
+    },
     /// A scroll the page had no use for, in the directions of a DOM wheel event.
-    Scroll { x: f32, y: f32 },
+    Scroll {
+        x: f32,
+        y: f32,
+    },
     /// A file to save, in base64.
-    Save { name: String, data: String },
+    Save {
+        name: String,
+        data: String,
+    },
     #[serde(skip)]
     OpenUrl(String),
     #[serde(skip)]

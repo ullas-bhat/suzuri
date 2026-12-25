@@ -47,4 +47,39 @@ Every change inside one of Suzuri's own files is marked with a `SUZURI:` comment
 - Each output is a page of its own. JavaScript loaded by one cell is not available to
   another, so put the library in the output that uses it.
 - Outputs that talk to Python from the page do not work: ipywidgets and `FigureWidget`.
+- A packaged app may block `http://` pages in an `<iframe>`, such as a local Dash app,
+  because macOS requires `https` unless `Info.plist` says otherwise. Not tested.
 
+## How it was tested
+
+- Ullas ran a test build on 2026-12-25 with sample notebooks and confirmed it works.
+- Automated tests: `cargo test -p web_output -p repl`. They cover choosing the format,
+  building the page, and keeping pages inside the notebook's folder. They cannot open a
+  web view, so check that part in the app.
+
+To build and run the app without full Xcode, from the root of the checkout:
+
+```sh
+cargo build -p zed --bin zed --features gpui_platform/runtime_shaders
+./target/debug/zed --user-data-dir /tmp/suzuri-test path/to/notebooks
+```
+
+## Reapplying after a Suzuri update
+
+Merging Suzuri into a branch that has this change keeps it. To put it on a fresh copy
+instead, find the commits and cherry-pick them, oldest first:
+
+```sh
+git log --oneline --reverse main -- crates/web_output fork-notes/notebook-interactive-outputs.md
+```
+
+The new files apply cleanly. If one of Suzuri's own files conflicts, search this version
+for `SUZURI:` comments that mention a web view or `web_outputs`, and put those lines back.
+
+What the change depends on, and an update could break:
+
+- `gpui::NativeView`, which puts the web view in the window. It is new in GPUI.
+- `Output::new` in `outputs.rs`, which every output passes through.
+- `render_cell` in `notebook_ui.rs`, which must run before a code cell is drawn.
+
+If Suzuri or Zed adds its own interactive outputs, drop this change and take theirs.
