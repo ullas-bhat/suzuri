@@ -725,6 +725,10 @@ impl NotebookEditor {
                 kernel.force_shutdown(window, cx).detach();
             }
 
+            // SUZURI: the new kernel counts from 1 again.
+            self.abandon_execution_requests(cx);
+            self.clear_execution_counts(cx);
+
             self.kernel = Kernel::Restarting;
             cx.notify();
 
@@ -881,10 +885,55 @@ impl NotebookEditor {
                 });
             }
         }
+        // SUZURI: the numbers go with the outputs, as in Jupyter.
+        self.clear_execution_counts(cx);
         // SUZURI: see `disk_sync`.
         self.outputs_changed(cx);
         cx.notify();
     }
+
+    // SUZURI: begin. Clearing the cells' execution numbers.
+    /// Whether any cell shows an execution number. A cell such as `x = 1` has one without
+    /// having outputs.
+    fn has_execution_counts(&self, cx: &App) -> bool {
+        use super::RunnableCell as _;
+        self.cell_map.values().any(|cell| match cell {
+            Cell::Code(cell) => cell.read(cx).execution_count().is_some(),
+            Cell::Markdown(_) | Cell::Raw(_) => false,
+        })
+    }
+
+    fn clear_execution_counts(&mut self, cx: &mut Context<Self>) {
+        if !self.has_execution_counts(cx) {
+            return;
+        }
+        for cell in self.cell_map.values() {
+            if let Cell::Code(cell) = cell {
+                cell.update(cx, |cell, cx| {
+                    cell.clear_execution_count();
+                    cx.notify();
+                });
+            }
+        }
+        // The numbers are saved in the file, so the notebook now differs from it.
+        self.outputs_changed(cx);
+    }
+
+    /// Forgets the runs sent to a kernel that is being replaced. A message it sent before
+    /// it stopped could otherwise still number a cell, and a cell it was running would
+    /// look busy forever. Cells queued for a kernel that is still starting are not in
+    /// `execution_requests` yet, so they stay queued.
+    fn abandon_execution_requests(&mut self, cx: &mut Context<Self>) {
+        for (_, cell_id) in std::mem::take(&mut self.execution_requests) {
+            if let Some(Cell::Code(cell)) = self.cell_map.get(&cell_id) {
+                cell.update(cx, |cell, cx| {
+                    cell.abandon_execution();
+                    cx.notify();
+                });
+            }
+        }
+    }
+    // SUZURI: end
 
     fn run_cells(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for cell_id in self.cell_order.clone() {
@@ -1363,7 +1412,9 @@ impl NotebookEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let has_outputs = self.has_outputs(window, cx);
+        // SUZURI: Clear all outputs also clears the execution numbers, so it is offered when
+        // there are only those.
+        let has_outputs = self.has_outputs(window, cx) || self.has_execution_counts(cx);
 
         v_flex()
             .max_w(px(CONTROL_SIZE + 4.0))
@@ -3096,6 +3147,66 @@ mod tests {
                 }
                 other => panic!("expected a single error output, got: {other:?}"),
             }
+        });
+    }
+
+    #[gpui::test]
+    async fn suzuri_clearing_outputs_clears_execution_numbers(cx: &mut TestAppContext) {
+        use crate::notebook::RunnableCell as _;
+
+        let (editor, cx) = notebook_with_missing_interpreter(cx).await;
+        let cell = code_cell(&editor, cx);
+        // Numbered but without outputs, as after running `x = 1`.
+        cell.update(cx, |cell, _| {
+            cell.set_execution_count(3);
+        });
+        assert!(editor.read_with(cx, |editor, cx| editor.has_execution_counts(cx)));
+
+        editor.update_in(cx, |editor, window, cx| editor.clear_outputs(window, cx));
+
+        cell.read_with(cx, |cell, cx| {
+            let nbformat::v4::Cell::Code {
+                execution_count, ..
+            } = cell.to_nbformat_cell(cx)
+            else {
+                panic!("expected a code cell");
+            };
+            assert_eq!(execution_count, None, "the saved file has no number either");
+        });
+        assert!(editor.read_with(cx, |editor, cx| editor.has_unsaved_run(cx)));
+    }
+
+    #[gpui::test]
+    async fn suzuri_restarting_the_kernel_clears_execution_numbers(cx: &mut TestAppContext) {
+        use crate::notebook::RunnableCell as _;
+
+        let (editor, cx) = notebook_with_missing_interpreter(cx).await;
+        // Let the launch that opening the notebook began fail first, so that it does not
+        // replace the kernel below.
+        cx.run_until_parked();
+        let cell = code_cell(&editor, cx);
+        cell.update_in(cx, |cell, window, cx| {
+            cell.show_kernel_error("an output from before the restart", window, cx);
+            cell.set_execution_count(3);
+        });
+        // The cell is being run by the kernel that is about to be replaced.
+        editor.update_in(cx, |editor, window, cx| {
+            let kernel = FakeRunningKernel::new(Arc::new(AtomicBool::new(false)));
+            editor.kernel = Kernel::RunningKernel(Box::new(kernel));
+            let cell_id = editor.cell_order[0].clone();
+            editor
+                .execution_requests
+                .insert("old request".to_string(), cell_id);
+            cell.update(cx, |cell, _| cell.start_execution());
+
+            editor.restart_kernel(&RestartKernel, window, cx);
+            assert!(editor.execution_requests.is_empty());
+        });
+
+        cell.read_with(cx, |cell, _| {
+            assert_eq!(cell.execution_count(), None);
+            assert!(!cell.is_executing(), "its kernel is gone");
+            assert!(cell.has_outputs(), "restarting keeps the outputs");
         });
     }
 

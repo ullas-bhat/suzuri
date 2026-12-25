@@ -966,6 +966,20 @@ impl CodeCell {
         self.execution_duration = None;
     }
 
+    // SUZURI: begin. Used when the outputs are cleared or the kernel restarts.
+    /// Forgets the number the kernel gave this cell's last run.
+    pub fn clear_execution_count(&mut self) {
+        self.execution_count = None;
+    }
+
+    /// Stops showing the cell as running, for a run whose kernel is gone. Unlike
+    /// `finish_execution` it reports no run time, because the run did not finish.
+    pub fn abandon_execution(&mut self) {
+        self.execution_start_time = None;
+        self.is_executing = false;
+    }
+    // SUZURI: end
+
     pub fn start_execution(&mut self) {
         self.execution_start_time = Some(Instant::now());
         self.execution_duration = None;
