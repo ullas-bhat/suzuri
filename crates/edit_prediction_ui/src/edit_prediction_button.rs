@@ -1475,6 +1475,16 @@ impl StatusItemView for EditPredictionButton {
                 editor.entity_id().as_u64() as usize,
             ));
             self.update_enabled(editor, cx);
+        // SUZURI: a notebook's cells get predictions, but the notebook is not an editor.
+        } else if let Some(predictions) =
+            item.and_then(|item| item.act_as::<editor::ItemEditPredictions>(cx))
+        {
+            self.editor_subscription = None;
+            self.editor_enabled = Some(predictions.read(cx).enabled);
+            // The menu must not act on the editor that was active before.
+            self.language = None;
+            self.file = None;
+            self.editor_focus_handle = None;
         } else {
             self.language = None;
             self.editor_subscription = None;
@@ -1795,6 +1805,79 @@ mod tests {
     use settings::RootUserSettings;
     use workspace::AppState;
     use zed_credentials_provider::ZedCredentialsProvider;
+
+    struct CellsItem {
+        focus_handle: FocusHandle,
+        predictions: Entity<editor::ItemEditPredictions>,
+    }
+
+    impl Render for CellsItem {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    impl Focusable for CellsItem {
+        fn focus_handle(&self, _: &App) -> FocusHandle {
+            self.focus_handle.clone()
+        }
+    }
+
+    impl gpui::EventEmitter<()> for CellsItem {}
+
+    impl workspace::Item for CellsItem {
+        type Event = ();
+
+        fn tab_content_text(&self, _: usize, _: &App) -> SharedString {
+            "cells".into()
+        }
+
+        fn act_as_type<'a>(
+            &'a self,
+            type_id: std::any::TypeId,
+            self_handle: &'a Entity<Self>,
+            _: &'a App,
+        ) -> Option<gpui::AnyEntity> {
+            if type_id == std::any::TypeId::of::<editor::ItemEditPredictions>() {
+                Some(self.predictions.clone().into())
+            } else if type_id == std::any::TypeId::of::<Self>() {
+                Some(self_handle.clone().into())
+            } else {
+                None
+            }
+        }
+    }
+
+    // SUZURI: the Copilot icon was crossed out in notebooks while suggestions worked.
+    #[gpui::test]
+    async fn suzuri_button_follows_items_made_of_editors(cx: &mut TestAppContext) {
+        let app_state = cx.update(AppState::test);
+        let project = Project::test(app_state.fs.clone(), [], cx).await;
+        let button = cx.new(|cx| {
+            EditPredictionButton::new(
+                app_state.fs.clone(),
+                app_state.user_store.clone(),
+                PopoverMenuHandle::default(),
+                project,
+                cx,
+            )
+        });
+        let cx = cx.add_empty_window();
+        for enabled in [true, false] {
+            cx.update(|window, cx| {
+                let item = cx.new(|cx| CellsItem {
+                    focus_handle: cx.focus_handle(),
+                    predictions: cx.new(|_| editor::ItemEditPredictions { enabled }),
+                });
+                button.update(cx, |button, cx| {
+                    button.set_active_pane_item(Some(&item), window, cx);
+                    assert_eq!(button.editor_enabled, Some(enabled));
+                    button.set_active_pane_item(None, window, cx);
+                    assert_eq!(button.editor_enabled, None);
+                });
+            });
+        }
+    }
 
     #[gpui::test]
     async fn test_credentials_survive_button_recreation(cx: &mut TestAppContext) {

@@ -119,6 +119,8 @@ pub struct NotebookEditor {
     // SUZURI: begin. See `disk_sync`.
     synced_contents: disk_sync::SyncedContents,
     cell_history: cell_history::CellHistory,
+    // For the status bar's edit prediction button.
+    edit_predictions: Entity<editor::ItemEditPredictions>,
     // SUZURI: end
 }
 
@@ -256,6 +258,9 @@ impl NotebookEditor {
             // SUZURI: begin. See `disk_sync`.
             synced_contents: disk_sync::SyncedContents::new(notebook_item.read(cx)),
             cell_history: Default::default(),
+            edit_predictions: cx.new(|_| editor::ItemEditPredictions {
+                enabled: edit_prediction_project.is_some(),
+            }),
         };
         editor.watch_buffer(window, cx);
         // SUZURI: end
@@ -2208,6 +2213,22 @@ impl Item for NotebookEditor {
         self.reload_from_disk(project, window, cx)
     }
 
+    // SUZURI: lets the status bar show whether the cells get edit predictions.
+    fn act_as_type<'a>(
+        &'a self,
+        type_id: std::any::TypeId,
+        self_handle: &'a Entity<Self>,
+        _: &'a App,
+    ) -> Option<gpui::AnyEntity> {
+        if type_id == std::any::TypeId::of::<Self>() {
+            Some(self_handle.clone().into())
+        } else if type_id == std::any::TypeId::of::<editor::ItemEditPredictions>() {
+            Some(self.edit_predictions.clone().into())
+        } else {
+            None
+        }
+    }
+
     // SUZURI: begin. See `disk_sync`.
     fn has_conflict(&self, cx: &App) -> bool {
         self.is_out_of_sync(cx)
@@ -2461,6 +2482,18 @@ mod tests {
                     "a cell must not get the project's diffs and language servers"
                 );
             }
+        });
+    }
+
+    #[gpui::test]
+    async fn suzuri_notebook_tells_the_status_bar_about_predictions(cx: &mut TestAppContext) {
+        let (notebook, cx) = open_test_notebook(NOTEBOOK_WITHOUT_A_KERNEL, None, cx).await;
+        cx.update(|_, cx| {
+            let item: Box<dyn ItemHandle> = Box::new(notebook.clone());
+            let predictions = item.act_as::<editor::ItemEditPredictions>(cx);
+            assert!(predictions.is_some_and(|predictions| predictions.read(cx).enabled));
+            assert!(item.act_as::<NotebookEditor>(cx).is_some());
+            assert!(item.act_as::<editor::Editor>(cx).is_none());
         });
     }
 

@@ -1,5 +1,12 @@
 use super::*;
 
+// SUZURI: a notebook is not an editor, so the status bar cannot read this from one.
+/// Whether edit predictions are on in an item made of several editors, for the status
+/// bar's button. Such an item returns this from `Item::act_as_type`.
+pub struct ItemEditPredictions {
+    pub enabled: bool,
+}
+
 pub fn make_suggestion_styles(cx: &App) -> EditPredictionStyles {
     EditPredictionStyles {
         insertion: HighlightStyle {
