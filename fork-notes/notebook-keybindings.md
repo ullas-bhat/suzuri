@@ -2,7 +2,8 @@
 
 Branch: `notebook-keybindings`. Based on the fork's `main` at `e53aa52448`
 (Suzuri 0.9.0 plus Copilot in notebook cells).
-The code is one commit, "Add classic Jupyter keys to notebooks".
+The code is two commits, oldest first: "Add classic Jupyter keys to notebooks" and "Test the
+default notebook keys" (tests only).
 
 ## The keys
 
@@ -55,8 +56,8 @@ Vim keymap loads later.
 Merging Suzuri into a branch that has this commit keeps the change. For a fresh copy:
 
 ```sh
-git log --oneline --grep "classic Jupyter keys" notebook-keybindings
-git cherry-pick <commit>
+git log --oneline --grep "classic Jupyter keys to" --grep "default notebook keys" notebook-keybindings
+git cherry-pick <first commit> <second commit>
 ```
 
 It needs `disk_sync::load_cell` and `cell_history::begin_cells_change`, which are
