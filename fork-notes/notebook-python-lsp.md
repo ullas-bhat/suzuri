@@ -78,8 +78,8 @@ cell's editor gets a provider that translates requests and answers this way.
 
 On 2026-12-25:
 
-- The new tests (`language_server.rs`), all 129 `repl` tests and the 12 `editor` tests
-  matching `definition` pass. Clippy is clean for `repl` and `editor`.
+- The new tests (`language_server.rs`), all 129 `repl` tests and all 1279
+  `editor` tests pass. Clippy is clean for `repl` and `editor`.
 - The installed basedpyright was given a made-up `.ipynb.42.py` path outside the app. It
   returned definitions, hover text, completions and automatic imports.
 - Ullas confirmed in the running app that the language server answers in cells. They found
