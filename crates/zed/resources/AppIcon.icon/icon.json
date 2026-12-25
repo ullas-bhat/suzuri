@@ -7,7 +7,15 @@
       "layers" : [
         {
           "glass" : false,
-          "image-name" : "pebble.svg",
+          "image-name-specializations" : [
+            {
+              "value" : "pebble.svg"
+            },
+            {
+              "appearance" : "dark",
+              "value" : "pebble-dark.svg"
+            }
+          ],
           "name" : "pebble"
         }
       ],

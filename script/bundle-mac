@@ -149,6 +149,7 @@ fi
 #   xcrun actool crates/zed/resources/AppIcon.icon --compile <dir> --app-icon AppIcon \
 #     --platform macosx --minimum-deployment-target 10.15 --output-partial-info-plist <dir>/p.plist
 #   cp <dir>/Assets.car crates/zed/resources/AppIcon.car
+# Without Xcode, script/suzuri-dark-app-icon.m can still change the dark-style pebble.
 if [[ "$channel" == "dev" ]]; then
     cp "crates/zed/resources/AppIcon.car" "${app_path}/Contents/Resources/Assets.car"
     /usr/libexec/PlistBuddy -c "Add :CFBundleIconName string AppIcon" "${app_path}/Contents/Info.plist"
