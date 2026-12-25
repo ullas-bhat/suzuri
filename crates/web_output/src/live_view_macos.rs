@@ -145,7 +145,7 @@ define_class!(
                     headerFields: &*headers
                 ];
                 let _: () = msg_send![task, didReceiveResponse: &*response];
-                let _: () = msg_send![task, didReceiveData: &*NSData::from_vec(body)];
+                let _: () = msg_send![task, didReceiveData: &*NSData::with_bytes(&body)];
                 let _: () = msg_send![task, didFinish];
             }
         }
