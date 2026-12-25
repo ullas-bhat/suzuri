@@ -240,7 +240,8 @@ mod tests {
     use super::super::cell_history::HistoryDirection;
     use super::super::disk_sync::tests::{edit_cell, notebook_json, open_notebook, sources, state};
     use super::*;
-    use gpui::{KeyBinding, KeyContext, Keymap, Keystroke, TestAppContext, VisualTestContext};
+    use gpui::{KeyContext, Keymap, Keystroke, TestAppContext, VisualTestContext};
+    use settings::KeymapFile;
 
     fn run(
         notebook: &Entity<NotebookEditor>,
@@ -396,58 +397,92 @@ mod tests {
         );
     }
 
-    /// The keys are single letters, so they must stay out of every editor inside the
-    /// notebook: the cells', and the kernel picker's query, which can be open while
-    /// the notebook is in command mode.
-    #[gpui::test]
-    fn test_letter_keys_apply_only_outside_editors(_: &mut TestAppContext) {
-        let context = KEYMAP_CONTEXT;
-        let keymap = Keymap::new(vec![KeyBinding::new("a", InsertCellAbove, Some(context))]);
-        let matches = |contexts: &[&str]| {
-            let contexts = contexts
-                .iter()
-                .map(|context| KeyContext::parse(context).unwrap())
-                .collect::<Vec<_>>();
-            let input = [Keystroke::parse("a").unwrap()];
-            !keymap.bindings_for_input(&input, &contexts).0.is_empty()
-        };
-        assert!(matches(&[
-            "Workspace",
-            "NotebookEditor notebook_mode=command"
-        ]));
-        assert!(!matches(&[
-            "Workspace",
-            "NotebookEditor notebook_mode=edit"
-        ]));
-        assert!(!matches(&[
-            "Workspace",
-            "NotebookEditor notebook_mode=command",
-            "Picker",
-            "Editor"
-        ]));
-
-        for (name, keymap) in [
-            (
-                "macos",
-                include_str!("../../../../../assets/keymaps/default-macos.json"),
-            ),
-            (
-                "linux",
-                include_str!("../../../../../assets/keymaps/default-linux.json"),
-            ),
-            (
-                "windows",
-                include_str!("../../../../../assets/keymaps/default-windows.json"),
-            ),
-        ] {
-            let binding = keymap.find("notebook::InsertCellAbove").unwrap();
-            let block = keymap[..binding].rfind("\"context\"").unwrap();
-            assert!(
-                keymap[block..binding].contains(context),
-                "{name} binds the letters in another context"
-            );
-        }
+    /// The action that each platform's default keymap runs for `keys`, given what has
+    /// the focus. Loading the real files also catches a misspelled action name.
+    fn default_actions(
+        keys: &'static str,
+        contexts: &[&str],
+        cx: &App,
+    ) -> Vec<Option<&'static str>> {
+        let input = keys
+            .split(' ')
+            .map(|key| Keystroke::parse(key).unwrap())
+            .collect::<Vec<_>>();
+        let contexts = contexts
+            .iter()
+            .map(|context| KeyContext::parse(context).unwrap())
+            .collect::<Vec<_>>();
+        ["macos", "linux", "windows"]
+            .into_iter()
+            .map(|platform| {
+                let path = format!("keymaps/default-{platform}.json");
+                // Partial, because this crate does not link every action in the files.
+                let bindings = KeymapFile::load_asset_allow_partial_failure(&path, cx).unwrap();
+                let (bindings, _) = Keymap::new(bindings).bindings_for_input(&input, &contexts);
+                bindings.first().map(|binding| binding.action().name())
+            })
+            .collect()
     }
 
-    const KEYMAP_CONTEXT: &str = "NotebookEditor && notebook_mode == command && !Editor";
+    const COMMAND_MODE: &[&str] = &["Workspace", "NotebookEditor notebook_mode=command"];
+    const EDITING_A_CELL: &[&str] = &["Workspace", "NotebookEditor notebook_mode=edit", "Editor"];
+    /// The kernel picker can be open while the notebook is in command mode.
+    const KERNEL_PICKER: &[&str] = &[
+        "Workspace",
+        "NotebookEditor notebook_mode=command",
+        "Picker",
+        "Editor",
+    ];
+
+    #[gpui::test]
+    fn test_default_keys_apply_only_in_command_mode(cx: &mut TestAppContext) {
+        let keys = [
+            ("a", "notebook::InsertCellAbove"),
+            ("b", "notebook::InsertCellBelow"),
+            ("x", "notebook::CutCell"),
+            ("c", "notebook::CopyCell"),
+            ("v", "notebook::PasteCellBelow"),
+            ("shift-v", "notebook::PasteCellAbove"),
+            ("z", "editor::Undo"),
+            ("shift-z", "editor::Redo"),
+            ("m", "notebook::ChangeCellToMarkdown"),
+            ("y", "notebook::ChangeCellToCode"),
+            ("j", "menu::SelectNext"),
+            ("k", "menu::SelectPrevious"),
+            ("i i", "notebook::InterruptKernel"),
+            ("0 0", "notebook::RestartKernel"),
+        ];
+        cx.update(|cx| {
+            for (keys, action) in keys {
+                assert_eq!(
+                    default_actions(keys, COMMAND_MODE, cx),
+                    [Some(action); 3],
+                    "{keys}"
+                );
+                assert_eq!(
+                    default_actions(keys, EDITING_A_CELL, cx),
+                    [None; 3],
+                    "{keys}"
+                );
+                assert_eq!(
+                    default_actions(keys, KERNEL_PICKER, cx),
+                    [None; 3],
+                    "{keys}"
+                );
+            }
+            // Suzuri's older `d d` binding also reaches the kernel picker, so only command
+            // mode is checked for it.
+            let delete = Some("notebook::DeleteCell");
+            assert_eq!(default_actions("d d", COMMAND_MODE, cx), [delete; 3]);
+            for contexts in [COMMAND_MODE, EDITING_A_CELL] {
+                let run = Some("notebook::Run");
+                assert_eq!(default_actions("ctrl-enter", contexts, cx), [run; 3]);
+                let run_and_insert = Some("notebook::RunAndInsertBelow");
+                assert_eq!(
+                    default_actions("alt-enter", contexts, cx),
+                    [run_and_insert; 3]
+                );
+            }
+        });
+    }
 }
