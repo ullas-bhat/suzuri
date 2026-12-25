@@ -993,6 +993,20 @@ impl SemanticsProvider for CellLanguageProvider {
         }))
     }
 
+    fn signature_help(
+        &self,
+        buffer: &Entity<Buffer>,
+        position: TextAnchor,
+        cx: &mut App,
+    ) -> Option<Task<Option<Vec<project::lsp_command::SignatureHelp>>>> {
+        let lsp_store = self.lsp_store(cx)?;
+        let (_, document, position) = self.document_position(buffer, position, cx)?;
+        // The answer holds no positions, so there is nothing to translate back.
+        Some(lsp_store.update(cx, |lsp_store, cx| {
+            lsp_store.signature_help(&document, position, cx)
+        }))
+    }
+
     fn document_highlights(
         &self,
         buffer: &Entity<Buffer>,
@@ -1117,6 +1131,7 @@ mod tests {
     use futures::StreamExt as _;
     use gpui::{TestAppContext, VisualTestContext};
     use language::FakeLspAdapter;
+    use std::time::Duration;
 
     #[test]
     fn suzuri_ipython_syntax_is_hidden_from_the_language_server() {
@@ -1165,6 +1180,7 @@ mod tests {
                         ..Default::default()
                     }),
                     definition_provider: Some(lsp::OneOf::Left(true)),
+                    signature_help_provider: Some(Default::default()),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -1311,6 +1327,56 @@ mod tests {
                 .head();
             assert_eq!(head, TextPoint::new(1, 4));
         });
+    }
+
+    #[gpui::test]
+    async fn suzuri_parameters_are_requested_while_typing_arguments(cx: &mut TestAppContext) {
+        let (_, notebook, server, cx) = open_python_notebook(&["def f(a, b): pass", "f"], cx).await;
+        let positions = Arc::new(std::sync::Mutex::new(Vec::new()));
+        server.set_request_handler::<lsp::request::SignatureHelpRequest, _, _>({
+            let positions = positions.clone();
+            move |params, _| {
+                positions
+                    .lock()
+                    .unwrap()
+                    .push(params.text_document_position_params.position);
+                async move {
+                    Ok(Some(lsp::SignatureHelp {
+                        signatures: vec![lsp::SignatureInformation {
+                            label: "(a, b) -> None".to_string(),
+                            documentation: None,
+                            parameters: None,
+                            active_parameter: None,
+                        }],
+                        active_signature: Some(0),
+                        active_parameter: Some(0),
+                    }))
+                }
+            }
+        });
+
+        let editor = cell_editor(&notebook, 1, cx);
+        editor.update_in(cx, |editor, window, cx| {
+            editor.move_to_end(&Default::default(), window, cx)
+        });
+        for text in ["(", "1", ",", " "] {
+            editor.update_in(cx, |editor, window, cx| {
+                editor.handle_input(text, window, cx)
+            });
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+        }
+        // Uses the default settings, which must keep asking after every argument.
+        assert_eq!(
+            positions.lock().unwrap().last(),
+            Some(&lsp::Position::new(1, "f(1, ".len() as u32))
+        );
+        assert!(
+            positions
+                .lock()
+                .unwrap()
+                .contains(&lsp::Position::new(1, 2))
+        );
     }
 
     #[gpui::test]

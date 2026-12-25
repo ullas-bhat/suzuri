@@ -5,8 +5,8 @@ Copilot, Jupyter keys and execute group changes.
 
 Status: see "What was checked" below.
 
-Code cells get completions (including the ones that add an import), hover, go to
-definition and highlights of the symbol under the cursor. All of them work across cells:
+Code cells get completions (including the ones that add an import), hover, function
+parameters while typing a call, go to definition and highlights of the symbol under the cursor. All of them work across cells:
 a function defined in one cell is known in the others.
 
 ## Why it is needed
@@ -32,6 +32,9 @@ cell's editor gets a provider that translates requests and answers this way.
 | `crates/repl/src/notebook/notebook_ui/language_server.rs` | New file with all the logic and its tests. |
 | `crates/repl/src/notebook/notebook_ui.rs` | `mod language_server`, the `cells_document` field, and one `init_language_server` call in `new`. |
 | `crates/editor/src/editor.rs` | New method `Addon::open_definition`, which does nothing by default. |
+| `crates/editor/src/editor.rs`, `signature_help.rs` | New method `SemanticsProvider::signature_help`, so that a cell, which has no project, can ask for a function's parameters. |
+| `crates/editor/src/element.rs` | `layout_signature_help` may place the popup anywhere in the window for a cell. Inside a one-line cell it would cover the completions list. |
+| `assets/settings/default.json` | `auto_signature_help` is on by default, for `.py` files and all other languages too. |
 | `crates/editor/src/navigation.rs` | `navigate_to_hover_links` offers the first definition to the editor's addons before opening it. Without this, a definition in another cell opens in a new tab. |
 | `assets/keymaps/default-*.json` | Enter accepts a suggestion and Escape closes the list, in all three files. |
 | `crates/repl/src/notebook/notebook_ui/cell_commands.rs` | Three functions made `pub(super)`, for a test in `language_server.rs`, and a test of those two keys. |
@@ -60,8 +63,7 @@ cell's editor gets a provider that translates requests and answers this way.
 ## Limits
 
 - Python only, and local projects only (not SSH, WSL or containers).
-- Not offered in cells: error underlines, rename, find all references, signature help and
-  inlay hints.
+- Not offered in cells: error underlines, rename, find all references and inlay hints.
 - "Go back" does not return to the previous cell after a jump between cells.
 - When a name is defined in several cells, the jump goes to the last one above the cursor,
   even if the cells were run in another order.

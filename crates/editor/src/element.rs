@@ -5135,12 +5135,28 @@ impl EditorElement {
             return;
         };
 
+        // SUZURI: begin. An editor as tall as its text, as a notebook's cell is, can be one
+        // line high. Kept inside it, the popover would cover the completions menu below.
+        let is_sized_by_content = matches!(
+            self.editor.read(cx).mode(),
+            EditorMode::Full {
+                sizing_behavior: SizingBehavior::SizeByContent,
+                ..
+            }
+        );
+        let available_bounds = if is_sized_by_content {
+            Bounds::new(gpui::Point::default(), window.viewport_size())
+        } else {
+            hitbox.bounds
+        };
+        // SUZURI: end
+
         let max_size = size(
             (120. * em_width) // Default size
                 .min(hitbox.size.width / 2.) // Shrink to half of the editor width
                 .max(MIN_POPOVER_CHARACTER_WIDTH * em_width), // Apply minimum width of 20 characters
             (16. * line_height) // Default size
-                .min(hitbox.size.height / 2.) // Shrink to half of the editor height
+                .min(available_bounds.size.height / 2.) // Shrink to half of the available height
                 .max(MIN_POPOVER_LINE_HEIGHT * line_height), // Apply minimum height of 4 lines
         );
 
@@ -5201,12 +5217,12 @@ impl EditorElement {
                 .is_some_and(|menu| bounds.intersects(&menu.bounds))
         };
 
-        let final_origin = if popover_bounds_above.is_contained_within(hitbox)
+        let final_origin = if popover_bounds_above.is_contained_within(&available_bounds)
             && !intersects_menu(popover_bounds_above)
         {
             // try placing above cursor
             popover_bounds_above.origin
-        } else if popover_bounds_below.is_contained_within(hitbox)
+        } else if popover_bounds_below.is_contained_within(&available_bounds)
             && !intersects_menu(popover_bounds_below)
         {
             // try placing below cursor
@@ -5238,14 +5254,14 @@ impl EditorElement {
                     // bottom of context menu
                     point(menu.bounds.left(), menu.bounds.bottom() + HOVER_POPOVER_GAP),
                 ];
-                possible_origins
-                    .into_iter()
-                    .find(|&origin| Bounds::new(origin, actual_size).is_contained_within(hitbox))
+                possible_origins.into_iter().find(|&origin| {
+                    Bounds::new(origin, actual_size).is_contained_within(&available_bounds)
+                })
             });
             origin_surrounding_menu.unwrap_or_else(|| {
                 // fallback to existing above/below cursor logic
                 // this might overlap menu or overflow in rare case
-                if popover_bounds_above.is_contained_within(hitbox) {
+                if popover_bounds_above.is_contained_within(&available_bounds) {
                     popover_bounds_above.origin
                 } else {
                     popover_bounds_below.origin

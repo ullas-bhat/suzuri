@@ -194,12 +194,22 @@ impl Editor {
         else {
             return;
         };
-        let Some(lsp_store) = self.project().map(|p| p.read(cx).lsp_store()) else {
+        // SUZURI: begin. An editor without a project, as a notebook's cell is, asks its
+        // semantics provider instead.
+        let provided_task = self
+            .semantics_provider
+            .as_ref()
+            .and_then(|provider| provider.signature_help(&buffer, buffer_position, cx));
+        let lsp_task = if let Some(task) = provided_task {
+            task
+        } else if let Some(lsp_store) = self.project().map(|p| p.read(cx).lsp_store()) {
+            lsp_store.update(cx, |lsp_store, cx| {
+                lsp_store.signature_help(&buffer, buffer_position, cx)
+            })
+        } else {
             return;
         };
-        let lsp_task = lsp_store.update(cx, |lsp_store, cx| {
-            lsp_store.signature_help(&buffer, buffer_position, cx)
-        });
+        // SUZURI: end
         let language = self.language_at(position, cx);
 
         let signature_help_delay_ms = if use_delay {

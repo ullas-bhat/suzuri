@@ -12164,6 +12164,16 @@ pub trait SemanticsProvider {
         None
     }
 
+    // SUZURI: `None` leaves the request to the editor's project, if it has one.
+    fn signature_help(
+        &self,
+        _buffer: &Entity<Buffer>,
+        _position: text::Anchor,
+        _cx: &mut App,
+    ) -> Option<Task<Option<Vec<project::lsp_command::SignatureHelp>>>> {
+        None
+    }
+
     fn inline_values(
         &self,
         buffer_handle: Entity<Buffer>,
