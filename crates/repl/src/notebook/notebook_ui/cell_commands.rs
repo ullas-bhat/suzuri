@@ -1,0 +1,453 @@
+//! The cell commands behind Jupyter's classic command-mode keys: inserting above or
+//! below, cutting, copying and pasting cells, and turning a cell into code or
+//! markdown.
+//!
+//! Every command that changes the cells builds the new cell in notebook format and
+//! loads it with `load_cell`, so it gets the same subscriptions as a cell read from
+//! the file. A cell whose type changes gets a new id: undo and the unsaved-changes
+//! check both compare the order of ids, so neither would notice it otherwise.
+//!
+//! The keys themselves are in `assets/keymaps/default-*.json`. Deleting, undoing,
+//! running and moving between cells already had commands and only gained keys there.
+
+use super::*;
+use gpui::ClipboardItem;
+use nbformat::v4::CellMetadata;
+use serde::{Deserialize, Serialize};
+
+actions!(
+    notebook,
+    [
+        /// Inserts a code cell above the current cell, staying in command mode.
+        InsertCellAbove,
+        /// Inserts a code cell below the current cell, staying in command mode.
+        InsertCellBelow,
+        /// Runs the current cell and inserts a code cell below it.
+        RunAndInsertBelow,
+        /// Cuts the current cell.
+        CutCell,
+        /// Copies the current cell.
+        CopyCell,
+        /// Pastes the copied cell above the current cell.
+        PasteCellAbove,
+        /// Pastes the copied cell below the current cell.
+        PasteCellBelow,
+        /// Turns the current cell into a markdown cell.
+        ChangeCellToMarkdown,
+        /// Turns the current cell into a code cell.
+        ChangeCellToCode,
+    ]
+);
+
+/// The clipboard's metadata for a copied cell. The clipboard's text is the cell's
+/// source, so a cell can also be pasted into any editor.
+#[derive(Serialize, Deserialize)]
+struct CopiedCell {
+    notebook_cell: nbformat::v4::Cell,
+}
+
+/// Where a new cell goes, relative to the selected one.
+#[derive(Clone, Copy)]
+enum InsertPosition {
+    Above,
+    Below,
+}
+
+/// A code cell that has not run, with a new id.
+fn code_cell(metadata: CellMetadata, source: Vec<String>) -> nbformat::v4::Cell {
+    nbformat::v4::Cell::Code {
+        id: Uuid::new_v4().into(),
+        metadata,
+        execution_count: None,
+        source,
+        outputs: Vec::new(),
+    }
+}
+
+/// A markdown cell with a new id.
+fn markdown_cell(metadata: CellMetadata, source: Vec<String>) -> nbformat::v4::Cell {
+    nbformat::v4::Cell::Markdown {
+        id: Uuid::new_v4().into(),
+        metadata,
+        source,
+        attachments: None,
+    }
+}
+
+/// The parts of a cell that survive a change of type. A code cell's outputs do not,
+/// as in Jupyter, though undo brings them back.
+fn into_metadata_and_source(cell: nbformat::v4::Cell) -> (CellMetadata, Vec<String>) {
+    match cell {
+        nbformat::v4::Cell::Code {
+            metadata, source, ..
+        }
+        | nbformat::v4::Cell::Markdown {
+            metadata, source, ..
+        }
+        | nbformat::v4::Cell::Raw {
+            metadata, source, ..
+        } => (metadata, source),
+    }
+}
+
+/// Ids must be unique in a notebook, and one copied cell can be pasted many times.
+fn with_new_id(mut cell: nbformat::v4::Cell) -> nbformat::v4::Cell {
+    match &mut cell {
+        nbformat::v4::Cell::Code { id, .. }
+        | nbformat::v4::Cell::Markdown { id, .. }
+        | nbformat::v4::Cell::Raw { id, .. } => *id = Uuid::new_v4().into(),
+    }
+    cell
+}
+
+/// Listens for this module's actions on the notebook's root element.
+pub(super) fn register_actions(element: Div, cx: &mut Context<NotebookEditor>) -> Div {
+    element
+        .on_action(cx.listener(|this, _: &InsertCellAbove, window, cx| {
+            this.insert_code_cell(InsertPosition::Above, window, cx)
+        }))
+        .on_action(cx.listener(|this, _: &InsertCellBelow, window, cx| {
+            this.insert_code_cell(InsertPosition::Below, window, cx)
+        }))
+        .on_action(cx.listener(|this, _: &RunAndInsertBelow, window, cx| {
+            this.run_current_cell(&Run, window, cx);
+            this.add_code_block(window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &CutCell, window, cx| {
+            this.copy_cell(cx);
+            this.delete_cell(window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &CopyCell, _, cx| this.copy_cell(cx)))
+        .on_action(cx.listener(|this, _: &PasteCellAbove, window, cx| {
+            this.paste_cell(InsertPosition::Above, window, cx)
+        }))
+        .on_action(cx.listener(|this, _: &PasteCellBelow, window, cx| {
+            this.paste_cell(InsertPosition::Below, window, cx)
+        }))
+        .on_action(cx.listener(|this, _: &ChangeCellToMarkdown, window, cx| {
+            if !matches!(this.get_selected_cell(), Some(Cell::Markdown(_))) {
+                this.change_cell_type(markdown_cell, window, cx);
+            }
+        }))
+        .on_action(cx.listener(|this, _: &ChangeCellToCode, window, cx| {
+            if !matches!(this.get_selected_cell(), Some(Cell::Code(_))) {
+                this.change_cell_type(code_cell, window, cx);
+            }
+        }))
+}
+
+impl NotebookEditor {
+    /// Inserts an empty code cell. Unlike the toolbar's `add_code_block`, it does not
+    /// start editing the cell, which is what lets A or B be pressed repeatedly.
+    fn insert_code_cell(
+        &mut self,
+        position: InsertPosition,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cell = code_cell(CellMetadata::default(), Vec::new());
+        self.insert_cell(cell, position, window, cx);
+    }
+
+    /// Copies the selected cell, including edits that are not saved and its outputs.
+    fn copy_cell(&mut self, cx: &mut Context<Self>) {
+        let Some(cell) = self.get_selected_cell() else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string_with_json_metadata(
+            cell.current_source(cx),
+            CopiedCell {
+                notebook_cell: cell.to_nbformat_cell(cx),
+            },
+        ));
+    }
+
+    /// Pastes the copied cell. Text copied from elsewhere is not a cell and is ignored.
+    fn paste_cell(
+        &mut self,
+        position: InsertPosition,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|item| serde_json::from_str::<CopiedCell>(item.metadata()?).ok());
+        if let Some(copied) = copied {
+            self.insert_cell(with_new_id(copied.notebook_cell), position, window, cx);
+        }
+    }
+
+    /// Inserts a cell beside the selected one, as one change that undo reverts.
+    fn insert_cell(
+        &mut self,
+        cell: nbformat::v4::Cell,
+        position: InsertPosition,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_cells_change(cx);
+        let index = match position {
+            InsertPosition::Above => self.selected_cell_index,
+            InsertPosition::Below => self.selected_cell_index + 1,
+        }
+        .min(self.cell_order.len());
+        let id = cell.id().clone();
+        let cell = self.load_cell(&cell, window, cx);
+        self.cell_order.insert(index, id.clone());
+        self.cell_map.insert(id, cell);
+        self.cell_list.splice(index..index, 1);
+        self.select_changed_cell(index, window, cx);
+    }
+
+    /// Replaces the selected cell with one of another type, made by `new_cell` from the
+    /// same metadata and source. It is one change that undo reverts.
+    fn change_cell_type(
+        &mut self,
+        new_cell: fn(CellMetadata, Vec<String>) -> nbformat::v4::Cell,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let index = self.selected_cell_index;
+        let Some(cell) = self.get_selected_cell() else {
+            return;
+        };
+        let (metadata, source) = into_metadata_and_source(cell.to_nbformat_cell(cx));
+        let cell = new_cell(metadata, source);
+
+        self.begin_cells_change(cx);
+        let id = cell.id().clone();
+        let cell = self.load_cell(&cell, window, cx);
+        // `get_selected_cell` found a cell at this index, so it is in bounds.
+        let previous_id = std::mem::replace(&mut self.cell_order[index], id.clone());
+        self.cell_map.remove(&previous_id);
+        self.cell_map.insert(id, cell);
+        self.cell_list.splice(index..index + 1, 1);
+        self.select_changed_cell(index, window, cx);
+    }
+
+    /// Selects the cell a command just made, in command mode so that the next key is a
+    /// command too, and tells the tab that the notebook has unsaved changes.
+    fn select_changed_cell(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected_cell_index = index;
+        self.cell_list.scroll_to_reveal_item(index);
+        self.enter_command_mode(window, cx);
+        cx.emit(());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::cell_history::HistoryDirection;
+    use super::super::disk_sync::tests::{edit_cell, notebook_json, open_notebook, sources, state};
+    use super::*;
+    use gpui::{KeyBinding, KeyContext, Keymap, Keystroke, TestAppContext, VisualTestContext};
+
+    fn run(
+        notebook: &Entity<NotebookEditor>,
+        cx: &mut VisualTestContext,
+        change: impl FnOnce(&mut NotebookEditor, &mut Window, &mut Context<NotebookEditor>),
+    ) {
+        notebook.update_in(cx, change);
+        cx.run_until_parked();
+    }
+
+    fn select(notebook: &Entity<NotebookEditor>, index: usize, cx: &mut VisualTestContext) {
+        run(notebook, cx, |notebook, window, cx| {
+            notebook.selected_cell_index = index;
+            notebook.enter_command_mode(window, cx);
+        });
+    }
+
+    fn undo(notebook: &Entity<NotebookEditor>, cx: &mut VisualTestContext) -> bool {
+        let applied = notebook.update_in(cx, |notebook, window, cx| {
+            notebook.apply_cell_history(HistoryDirection::Undo, window, cx)
+        });
+        cx.run_until_parked();
+        applied
+    }
+
+    fn selected_index_in_command_mode(
+        notebook: &Entity<NotebookEditor>,
+        cx: &mut VisualTestContext,
+    ) -> usize {
+        notebook.update_in(cx, |notebook, window, _| {
+            assert!(matches!(notebook.notebook_mode, NotebookMode::Command));
+            assert!(notebook.focus_handle.is_focused(window));
+            assert_eq!(notebook.cell_list.item_count(), notebook.cell_order.len());
+            assert_eq!(notebook.cell_map.len(), notebook.cell_order.len());
+            notebook.selected_cell_index
+        })
+    }
+
+    #[gpui::test]
+    async fn test_inserting_above_and_below_stays_in_command_mode(cx: &mut TestAppContext) {
+        let (_, _, notebook, cx) = open_notebook(notebook_json(&["one", "two"], true), cx).await;
+        select(&notebook, 1, cx);
+        run(&notebook, cx, |notebook, window, cx| {
+            notebook.insert_code_cell(InsertPosition::Above, window, cx)
+        });
+        assert_eq!(sources(&notebook, cx), ["one", "", "two"]);
+        assert_eq!(selected_index_in_command_mode(&notebook, cx), 1);
+        assert_eq!(state(&notebook, cx), (true, false));
+
+        edit_cell(&notebook, 1, "above", cx);
+        run(&notebook, cx, |notebook, window, cx| {
+            notebook.insert_code_cell(InsertPosition::Below, window, cx)
+        });
+        assert_eq!(sources(&notebook, cx), ["one", "above", "", "two"]);
+        assert_eq!(selected_index_in_command_mode(&notebook, cx), 2);
+
+        assert!(undo(&notebook, cx));
+        assert!(undo(&notebook, cx));
+        assert_eq!(sources(&notebook, cx), ["one", "two"]);
+        assert_eq!(state(&notebook, cx), (false, false));
+    }
+
+    #[gpui::test]
+    async fn test_inserting_into_an_empty_notebook(cx: &mut TestAppContext) {
+        for position in [InsertPosition::Above, InsertPosition::Below] {
+            let (_, _, notebook, cx) = open_notebook(notebook_json(&[], true), cx).await;
+            run(&notebook, cx, |notebook, window, cx| {
+                notebook.insert_code_cell(position, window, cx)
+            });
+            assert_eq!(sources(&notebook, cx), [""]);
+            assert_eq!(selected_index_in_command_mode(&notebook, cx), 0);
+        }
+    }
+
+    #[gpui::test]
+    async fn test_cut_and_paste(cx: &mut TestAppContext) {
+        let (_, _, notebook, cx) =
+            open_notebook(notebook_json(&["one", "two", "three"], true), cx).await;
+        edit_cell(&notebook, 0, "one\nedited", cx);
+        select(&notebook, 0, cx);
+        run(&notebook, cx, |notebook, window, cx| {
+            notebook.copy_cell(cx);
+            notebook.delete_cell(window, cx);
+        });
+        assert_eq!(sources(&notebook, cx), ["two", "three"]);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("one\nedited".to_string()),
+            "a copied cell can be pasted as text elsewhere"
+        );
+
+        run(&notebook, cx, |notebook, window, cx| {
+            notebook.paste_cell(InsertPosition::Below, window, cx)
+        });
+        assert_eq!(sources(&notebook, cx), ["two", "one\nedited", "three"]);
+        assert_eq!(selected_index_in_command_mode(&notebook, cx), 1);
+
+        // Pasting again must not produce two cells with one id.
+        run(&notebook, cx, |notebook, window, cx| {
+            notebook.paste_cell(InsertPosition::Above, window, cx)
+        });
+        assert_eq!(
+            sources(&notebook, cx),
+            ["two", "one\nedited", "one\nedited", "three"]
+        );
+        assert_eq!(selected_index_in_command_mode(&notebook, cx), 1);
+    }
+
+    #[gpui::test]
+    async fn test_pasting_plain_text_does_nothing(cx: &mut TestAppContext) {
+        let (_, _, notebook, cx) = open_notebook(notebook_json(&["one"], true), cx).await;
+        select(&notebook, 0, cx);
+        cx.write_to_clipboard(ClipboardItem::new_string("text".to_string()));
+        run(&notebook, cx, |notebook, window, cx| {
+            notebook.paste_cell(InsertPosition::Below, window, cx)
+        });
+        assert_eq!(sources(&notebook, cx), ["one"]);
+        assert_eq!(state(&notebook, cx), (false, false));
+    }
+
+    #[gpui::test]
+    async fn test_changing_a_cells_type_and_back(cx: &mut TestAppContext) {
+        let (_, _, notebook, cx) =
+            open_notebook(notebook_json(&["one", "# two\ntext"], true), cx).await;
+        let is_markdown = |notebook: &Entity<NotebookEditor>, cx: &mut VisualTestContext| {
+            notebook.read_with(cx, |notebook, _| {
+                matches!(notebook.get_selected_cell(), Some(Cell::Markdown(_)))
+            })
+        };
+        select(&notebook, 1, cx);
+        run(&notebook, cx, |notebook, window, cx| {
+            notebook.change_cell_type(markdown_cell, window, cx)
+        });
+        assert!(is_markdown(&notebook, cx));
+        assert_eq!(sources(&notebook, cx), ["one", "# two\ntext"]);
+        assert_eq!(selected_index_in_command_mode(&notebook, cx), 1);
+        assert_eq!(state(&notebook, cx), (true, false), "the change is unsaved");
+
+        run(&notebook, cx, |notebook, window, cx| {
+            notebook.change_cell_type(code_cell, window, cx)
+        });
+        assert!(!is_markdown(&notebook, cx));
+        assert_eq!(sources(&notebook, cx), ["one", "# two\ntext"]);
+
+        assert!(undo(&notebook, cx));
+        assert!(is_markdown(&notebook, cx));
+        assert!(undo(&notebook, cx));
+        assert!(!is_markdown(&notebook, cx));
+        assert_eq!(
+            state(&notebook, cx),
+            (false, false),
+            "undo restores the cell the file has"
+        );
+    }
+
+    /// The keys are single letters, so they must stay out of every editor inside the
+    /// notebook: the cells', and the kernel picker's query, which can be open while
+    /// the notebook is in command mode.
+    #[gpui::test]
+    fn test_letter_keys_apply_only_outside_editors(_: &mut TestAppContext) {
+        let context = KEYMAP_CONTEXT;
+        let keymap = Keymap::new(vec![KeyBinding::new("a", InsertCellAbove, Some(context))]);
+        let matches = |contexts: &[&str]| {
+            let contexts = contexts
+                .iter()
+                .map(|context| KeyContext::parse(context).unwrap())
+                .collect::<Vec<_>>();
+            let input = [Keystroke::parse("a").unwrap()];
+            !keymap.bindings_for_input(&input, &contexts).0.is_empty()
+        };
+        assert!(matches(&[
+            "Workspace",
+            "NotebookEditor notebook_mode=command"
+        ]));
+        assert!(!matches(&[
+            "Workspace",
+            "NotebookEditor notebook_mode=edit"
+        ]));
+        assert!(!matches(&[
+            "Workspace",
+            "NotebookEditor notebook_mode=command",
+            "Picker",
+            "Editor"
+        ]));
+
+        for (name, keymap) in [
+            (
+                "macos",
+                include_str!("../../../../../assets/keymaps/default-macos.json"),
+            ),
+            (
+                "linux",
+                include_str!("../../../../../assets/keymaps/default-linux.json"),
+            ),
+            (
+                "windows",
+                include_str!("../../../../../assets/keymaps/default-windows.json"),
+            ),
+        ] {
+            let binding = keymap.find("notebook::InsertCellAbove").unwrap();
+            let block = keymap[..binding].rfind("\"context\"").unwrap();
+            assert!(
+                keymap[block..binding].contains(context),
+                "{name} binds the letters in another context"
+            );
+        }
+    }
+
+    const KEYMAP_CONTEXT: &str = "NotebookEditor && notebook_mode == command && !Editor";
+}
