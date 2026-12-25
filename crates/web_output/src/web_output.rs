@@ -99,7 +99,8 @@ pub struct WebOutput {
     /// The user asked to run this output in a notebook that isn't trusted.
     allowed: bool,
     height: Pixels,
-    bounds: Bounds<Pixels>,
+    /// The part of the output that was last on screen, in the window's coordinates.
+    visible_bounds: Bounds<Pixels>,
     last_visible: Instant,
     live: Option<Live>,
     reloads: usize,
@@ -125,7 +126,7 @@ impl WebOutput {
             context: OutputContext::default(),
             allowed: false,
             height: INITIAL_HEIGHT,
-            bounds: Bounds::default(),
+            visible_bounds: Bounds::default(),
             last_visible: Instant::now(),
             live: None,
             reloads: 0,
@@ -207,8 +208,8 @@ impl WebOutput {
                     // this one, so it can't be updated from within an update.
                     PageEvent::Scroll { x, y } => cx.update(|window, cx| {
                         if let Some(this) = this.upgrade() {
-                            let bounds = this.read(cx).bounds;
-                            scroll(bounds, point(px(-x), px(-y)), window, cx);
+                            let visible_bounds = this.read(cx).visible_bounds;
+                            scroll(visible_bounds, point(px(-x), px(-y)), window, cx);
                         }
                     }),
                     PageEvent::Save { name, data } => {
@@ -255,18 +256,9 @@ impl WebOutput {
     }
 }
 
-/// Scrolls whatever is behind the output, at the pointer if that is over it.
-fn scroll(bounds: Bounds<Pixels>, delta: Point<Pixels>, window: &mut Window, cx: &mut App) {
-    let pointer = window.mouse_position();
-    let visible = bounds.intersect(&Bounds {
-        origin: Point::default(),
-        size: window.viewport_size(),
-    });
-    let position = if visible.contains(&pointer) {
-        pointer
-    } else {
-        visible.center()
-    };
+/// Scrolls whatever the output is in, such as the notebook.
+fn scroll(visible_bounds: Bounds<Pixels>, delta: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    let position = scroll_position(visible_bounds, window.mouse_position());
     window.dispatch_event(
         PlatformInput::Scroll(ScrollEvent {
             position,
@@ -275,6 +267,19 @@ fn scroll(bounds: Bounds<Pixels>, delta: Point<Pixels>, window: &mut Window, cx:
         }),
         cx,
     );
+}
+
+/// Where to send a scroll that the page handed back.
+///
+/// GPUI lets nothing behind a [`gpui::NativeView`] receive a scroll over it, not even
+/// one sent by us, so this is just outside the output's left edge. That is the cell's
+/// gutter in a notebook, and the editor's gutter below code run with the REPL.
+fn scroll_position(visible_bounds: Bounds<Pixels>, pointer: Point<Pixels>) -> Point<Pixels> {
+    let last_row = (visible_bounds.bottom() - px(1.)).max(visible_bounds.top());
+    point(
+        visible_bounds.left() - px(1.),
+        pointer.y.clamp(visible_bounds.top(), last_row),
+    )
 }
 
 fn colors(cx: &App) -> Colors {
@@ -366,8 +371,8 @@ impl Render for WebOutput {
                     move |bounds, window, cx| {
                         let visible = bounds.intersect(&window.content_mask().bounds);
                         this.update(cx, |this, cx| {
-                            this.bounds = bounds;
                             if !visible.is_empty() {
+                                this.visible_bounds = visible;
                                 this.became_visible(window, cx);
                             }
                         });
@@ -385,6 +390,17 @@ impl Render for WebOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::size;
+
+    #[test]
+    fn a_scroll_is_handed_back_outside_the_output() {
+        let visible = Bounds::new(point(px(50.), px(100.)), size(px(400.), px(300.)));
+        for (pointer_y, y) in [(20., 100.), (250., 250.), (900., 399.)] {
+            let position = scroll_position(visible, point(px(200.), px(pointer_y)));
+            assert_eq!(position, point(px(49.), px(y)));
+            assert!(!visible.contains(&position));
+        }
+    }
 
     #[test]
     fn page_messages_parse() -> anyhow::Result<()> {

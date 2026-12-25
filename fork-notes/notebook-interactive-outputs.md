@@ -37,7 +37,10 @@ Every change inside one of Suzuri's own files is marked with a `SUZURI:` comment
   `<script src="plot.js">` or `fetch("data.json")`. Files outside its folder cannot.
 - **Trust.** Saved outputs run code when shown. In a project that is not trusted, each
   one shows a "Show Output" button first.
-- **Scrolling** over a plot scrolls the notebook, unless the page uses the scroll.
+- **Scrolling** over an output scrolls the notebook. Only a part of the page that scrolls
+  by itself, such as a box with its own scrollbar, or a script that handles the scroll,
+  such as a map that zooms, keeps it. A box that reaches its end lets the notebook
+  scroll on.
 - **Web views are closed** when more than 12 are open, the one longest out of sight
   first. It loads again when scrolled back to, so zoom and slider positions are lost.
 - **Saving an image** from Plotly's toolbar opens a save dialog.
@@ -53,6 +56,11 @@ Every change inside one of Suzuri's own files is marked with a `SUZURI:` comment
 ## How it was tested
 
 - Ullas ran a test build on 2026-12-25 with sample notebooks and confirmed it works.
+- Scrolling over an output did not work in that build, which Ullas noticed later the same
+  day. GPUI gives nothing behind a native view the scrolls over it, including those the
+  page hands back, so `scroll_position` in `web_output.rs` now sends them just outside
+  the output's left edge. This was checked in a running app by sending trackpad events
+  to an xarray dataset, Plotly figures and a page with a scrolling box in it.
 - Automated tests: `cargo test -p web_output -p repl`. They cover choosing the format,
   building the page, and keeping pages inside the notebook's folder. They cannot open a
   web view, so check that part in the app.
@@ -79,6 +87,7 @@ for `SUZURI:` comments that mention a web view or `web_outputs`, and put those l
 What the change depends on, and an update could break:
 
 - `gpui::NativeView`, which puts the web view in the window. It is new in GPUI.
+- Room to the left of an output that belongs to the notebook, for scrolling over it.
 - `Output::new` in `outputs.rs`, which every output passes through.
 - `render_cell` in `notebook_ui.rs`, which must run before a code cell is drawn.
 
