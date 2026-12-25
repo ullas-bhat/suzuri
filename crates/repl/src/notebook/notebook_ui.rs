@@ -38,6 +38,8 @@ mod cell_history;
 mod sections;
 // SUZURI: the headings in the outline panel and in the `outline::Toggle` popup.
 mod heading_outline;
+// SUZURI: interactive outputs, shown in a web view.
+mod web_outputs;
 // SUZURI: the commands behind Jupyter's classic command-mode keys.
 mod cell_commands;
 
@@ -1770,6 +1772,8 @@ impl NotebookEditor {
 
         match cell {
             Cell::Code(cell) => {
+                // SUZURI: see `web_outputs`.
+                self.prepare_web_outputs(cell, cx);
                 cell.update(cx, |cell, _cx| {
                     cell.set_selected(is_selected)
                         .set_cell_position(cell_position);

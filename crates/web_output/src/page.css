@@ -1,0 +1,13 @@
+:root {
+  color-scheme: var(--suzuri-color-scheme);
+}
+html {
+  background: var(--suzuri-background);
+  color: var(--suzuri-text);
+  font: 14px -apple-system, sans-serif;
+  overscroll-behavior: none;
+}
+body {
+  margin: 0;
+  position: relative;
+}
