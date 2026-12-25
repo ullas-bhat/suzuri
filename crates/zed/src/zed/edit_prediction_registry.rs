@@ -393,35 +393,66 @@ mod tests {
         drop(app_state);
     }
 
-    // SUZURI: notebook cells are editors with no project of their own.
-    #[gpui::test]
-    async fn suzuri_copilot_is_assigned_to_notebook_cells(cx: &mut TestAppContext) {
-        let app_state = cx.update(|cx| {
+    // SUZURI: begin. Notebook cells are editors with no project of their own.
+    fn init_for_provider(
+        provider: EditPredictionProvider,
+        cx: &mut TestAppContext,
+    ) -> Arc<AppState> {
+        cx.update(|cx| {
             let app_state = AppState::test(cx);
             client::init(&app_state.client, cx);
             language_model::init(cx);
+            client::RefreshLlmTokenListener::register(
+                app_state.client.clone(),
+                app_state.user_store.clone(),
+                cx,
+            );
             editor::init(cx);
             cx.update_global::<SettingsStore, _>(|store: &mut SettingsStore, cx| {
                 store.update_user_settings(cx, |settings| {
                     settings.project.all_languages.edit_predictions =
                         Some(settings::EditPredictionSettingsContent {
-                            provider: Some(EditPredictionProvider::Copilot),
+                            provider: Some(provider),
                             ..Default::default()
                         });
                 });
             });
-            init(app_state.client.clone(), app_state.user_store.clone(), cx);
             app_state
-        });
+        })
+    }
+
+    fn cell_editor(
+        edit_prediction_project: Option<Entity<project::Project>>,
+        window: &mut Window,
+        cx: &mut Context<Editor>,
+    ) -> Editor {
+        let buffer = cx.new(|cx| language::Buffer::local("import numpy", cx));
+        let buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
+        let mut editor = Editor::new(editor::EditorMode::full(), buffer, None, window, cx);
+        editor.set_edit_prediction_project(edit_prediction_project);
+        editor
+    }
+
+    // Assigns Copilot directly while another provider is configured: with Copilot
+    // configured, its language server starts, which looks for Node and downloads it.
+    #[gpui::test]
+    async fn suzuri_copilot_is_assigned_to_notebook_cells(cx: &mut TestAppContext) {
+        let app_state = init_for_provider(EditPredictionProvider::None, cx);
         let project = project::Project::test(app_state.fs.clone(), [], cx).await;
 
         for edit_prediction_project in [None, Some(project)] {
             let is_notebook_cell = edit_prediction_project.is_some();
             let editor = cx.add_window(|window, cx| {
-                let buffer = cx.new(|cx| language::Buffer::local("import numpy", cx));
-                let buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
-                let mut editor = Editor::new(editor::EditorMode::full(), buffer, None, window, cx);
-                editor.set_edit_prediction_project(edit_prediction_project);
+                let mut editor = cell_editor(edit_prediction_project, window, cx);
+                assign_edit_prediction_provider(
+                    &mut editor,
+                    Some(EditPredictionProviderConfig::Copilot),
+                    EditPredictionRequestTrigger::EditorCreated,
+                    &app_state.client,
+                    app_state.user_store.clone(),
+                    window,
+                    cx,
+                );
                 editor
             });
             let provider_name = editor
@@ -434,6 +465,28 @@ mod tests {
             assert_eq!(provider_name, is_notebook_cell.then_some("copilot"));
         }
     }
+
+    // The provider is assigned as soon as an editor exists, so this fails if the
+    // project a cell sets while its editor is being built comes too late.
+    #[gpui::test]
+    async fn suzuri_new_notebook_cells_get_a_provider(cx: &mut TestAppContext) {
+        let app_state = init_for_provider(EditPredictionProvider::Zed, cx);
+        cx.update(|cx| init(app_state.client.clone(), app_state.user_store.clone(), cx));
+        let project = project::Project::test(app_state.fs.clone(), [], cx).await;
+
+        for edit_prediction_project in [None, Some(project)] {
+            let is_notebook_cell = edit_prediction_project.is_some();
+            let editor =
+                cx.add_window(|window, cx| cell_editor(edit_prediction_project, window, cx));
+            let has_provider = editor
+                .update(cx, |editor, _, _| {
+                    editor.edit_prediction_provider().is_some()
+                })
+                .unwrap();
+            assert_eq!(has_provider, is_notebook_cell);
+        }
+    }
+    // SUZURI: end
 
     #[gpui::test]
     async fn test_subscribe_uses_stale_provider_config_after_settings_change(
