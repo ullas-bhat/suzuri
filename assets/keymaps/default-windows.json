@@ -1697,6 +1697,13 @@
   {
     "context": "NotebookEditor && notebook_mode == command",
     "bindings": {
+      // SUZURI: begin. Collapse and expand the cells under a heading and hide a single
+      // cell, as in VS Code, and list the notebook's headings.
+      "ctrl-k ctrl-c": "notebook::ToggleCellHidden",
+      "left": "notebook::CollapseSection",
+      "right": "notebook::ExpandSection",
+      "ctrl-shift-o": "outline::Toggle",
+      // SUZURI: end
       // SUZURI: begin. Undo and redo for moving, inserting and deleting cells.
       "ctrl-z": "editor::Undo",
       "ctrl-y": "editor::Redo",

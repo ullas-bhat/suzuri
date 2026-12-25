@@ -6,14 +6,24 @@ use editor::{Anchor, AnchorRangeExt, Editor, scroll::Autoscroll};
 use editor::{MultiBufferOffset, RowHighlightOptions, SelectionEffects};
 use fuzzy_nucleo::StringMatch;
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, HighlightStyle,
-    ParentElement, Point, Rems, Render, Styled, StyledText, Task, WeakEntity, Window, div, rems,
+    AnyView, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
+    HighlightStyle, ParentElement, Point, Rems, Render, Styled, StyledText, Task, WeakEntity,
+    Window, div, rems,
 };
 use language::{OffsetRangeExt, Outline, OutlineItem, OutlineSearchEntry};
 use picker::{MatchLocation, Picker, PickerDelegate, PreviewUpdate};
 use theme::ActiveTheme;
 use ui::{ListItem, ListItemSpacing, prelude::*, utils::buffer_text_style};
 use workspace::{DismissDecision, ModalView};
+
+// SUZURI: a notebook is not an editor, so the outline panel cannot read its symbols.
+/// The outline of an item that is not a single editor, shown by the outline panel in place
+/// of its own list. Such an item returns this from `Item::act_as_type`.
+pub struct ItemOutline {
+    pub view: AnyView,
+    /// Focused when the panel is opened.
+    pub focus_handle: FocusHandle,
+}
 
 pub fn init(cx: &mut App) {
     cx.observe_new(OutlineView::register).detach();
