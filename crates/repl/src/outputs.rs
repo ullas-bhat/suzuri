@@ -53,6 +53,9 @@ use json::JsonView;
 
 mod html;
 
+// SUZURI: interactive outputs, shown in a web view.
+mod web;
+
 pub mod plain;
 use plain::TerminalOutput;
 
@@ -133,6 +136,11 @@ pub enum Output {
     },
     Json {
         content: Entity<JsonView>,
+        display_id: Option<String>,
+    },
+    // SUZURI: interactive outputs, shown in a web view.
+    Web {
+        content: Entity<web_output::WebOutput>,
         display_id: Option<String>,
     },
     ClearOutputWaitMarker,
@@ -218,6 +226,8 @@ impl Output {
             Self::Message(message) => Some(div().child(message.clone()).into_any_element()),
             Self::Table { content, .. } => Some(content.clone().into_any_element()),
             Self::Json { content, .. } => Some(content.clone().into_any_element()),
+            // SUZURI: interactive outputs, shown in a web view.
+            Self::Web { content, .. } => Some(content.clone().into_any_element()),
             Self::ErrorOutput(error_view) => error_view.render(window, cx),
             Self::ClearOutputWaitMarker => None,
         }
@@ -326,6 +336,8 @@ impl Output {
                         .into_any_element(),
                 ),
                 Self::Message(_) => None,
+                // SUZURI: interactive outputs, shown in a web view.
+                Self::Web { .. } => None,
                 Self::Table { content, .. } => {
                     Self::render_output_controls(content.clone(), workspace, window, cx)
                 }
@@ -343,6 +355,8 @@ impl Output {
             Output::Table { display_id, .. } => display_id.clone(),
             Output::Markdown { display_id, .. } => display_id.clone(),
             Output::Json { display_id, .. } => display_id.clone(),
+            // SUZURI: interactive outputs, shown in a web view.
+            Output::Web { display_id, .. } => display_id.clone(),
             Output::ClearOutputWaitMarker => None,
         }
     }
@@ -353,6 +367,11 @@ impl Output {
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
+        // SUZURI: begin. Interactive outputs, shown in a web view.
+        if let Some(output) = web::output(data, display_id.clone(), cx) {
+            return output;
+        }
+        // SUZURI: end
         match data.richest(rank_mime_type) {
             Some(MediaType::Json(json_value)) => match JsonView::from_value(json_value.clone()) {
                 Ok(json_view) => Output::Json {

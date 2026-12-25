@@ -923,6 +923,11 @@ impl CodeCell {
             .collect()
     }
 
+    // SUZURI: see `web_outputs`.
+    pub(super) fn output_views(&self) -> impl Iterator<Item = &Output> {
+        self.outputs.iter().map(|output| &output.view)
+    }
+
     pub fn has_outputs(&self) -> bool {
         !self.outputs.is_empty()
     }
