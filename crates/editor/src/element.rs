@@ -5112,6 +5112,24 @@ impl EditorElement {
         (controls, control_bounds)
     }
 
+    // SUZURI: the area that menus and popovers have to fit in. An editor as tall as its text,
+    // as a notebook's cell is, can be one line high, which would leave room for only a few
+    // lines of a menu or of documentation. They may use the whole height of the window.
+    fn popover_hitbox(&self, text_hitbox: &Hitbox, window: &Window, cx: &App) -> Hitbox {
+        let mut hitbox = text_hitbox.clone();
+        if matches!(
+            self.editor.read(cx).mode(),
+            EditorMode::Full {
+                sizing_behavior: SizingBehavior::SizeByContent,
+                ..
+            }
+        ) {
+            hitbox.bounds.origin.y = Pixels::ZERO;
+            hitbox.bounds.size.height = window.viewport_size().height;
+        }
+        hitbox
+    }
+
     fn layout_signature_help(
         &self,
         hitbox: &Hitbox,
@@ -5135,20 +5153,9 @@ impl EditorElement {
             return;
         };
 
-        // SUZURI: begin. An editor as tall as its text, as a notebook's cell is, can be one
-        // line high. Kept inside it, the popover would cover the completions menu below.
-        let is_sized_by_content = matches!(
-            self.editor.read(cx).mode(),
-            EditorMode::Full {
-                sizing_behavior: SizingBehavior::SizeByContent,
-                ..
-            }
-        );
-        let available_bounds = if is_sized_by_content {
-            Bounds::new(gpui::Point::default(), window.viewport_size())
-        } else {
-            hitbox.bounds
-        };
+        // SUZURI: begin. Kept inside a notebook's cell, the popover would cover the
+        // completions menu below.
+        let available_bounds = self.popover_hitbox(hitbox, window, cx).bounds;
         // SUZURI: end
 
         let max_size = size(
@@ -10052,6 +10059,8 @@ impl Element for EditorElement {
 
                     let gutter_settings = EditorSettings::get_global(cx).gutter;
 
+                    // SUZURI: see `popover_hitbox`.
+                    let popover_hitbox = self.popover_hitbox(&text_hitbox, window, cx);
                     let context_menu_layout =
                         if let Some(newest_selection_head) = newest_selection_head {
                             let newest_selection_point =
@@ -10059,7 +10068,7 @@ impl Element for EditorElement {
                             if (start_row..end_row).contains(&newest_selection_head.row()) {
                                 self.layout_cursor_popovers(
                                     line_height,
-                                    &text_hitbox,
+                                    &popover_hitbox,
                                     content_origin,
                                     right_margin,
                                     start_row,
@@ -10215,7 +10224,7 @@ impl Element for EditorElement {
                     if !cx.has_active_drag() {
                         self.layout_hover_popovers(
                             &snapshot,
-                            &hitbox,
+                            &popover_hitbox,
                             start_row..end_row,
                             content_origin,
                             scroll_pixel_position,

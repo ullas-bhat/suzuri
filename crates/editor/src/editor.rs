@@ -1664,7 +1664,8 @@ struct SnippetState {
 }
 
 pub struct RenameTarget {
-    range: Range<text::Anchor>,
+    // SUZURI: public for a notebook's cell, whose document has the range somewhere else.
+    pub range: Range<text::Anchor>,
     language_server_id: Option<LanguageServerId>,
 }
 
@@ -3363,6 +3364,15 @@ impl Editor {
 
     pub fn set_semantics_provider(&mut self, provider: Option<Rc<dyn SemanticsProvider>>) {
         self.semantics_provider = provider;
+    }
+
+    // SUZURI: the editor's project, or for an editor without one, as a notebook's cell is,
+    // the project its semantics provider answers from. Only for code help: everything
+    // else must keep treating such an editor as having no project.
+    pub(crate) fn language_project(&self) -> Option<Entity<Project>> {
+        self.project
+            .clone()
+            .or_else(|| self.semantics_provider.as_ref()?.project())
     }
 
     pub fn placeholder_text(&self, cx: &mut App) -> Option<String> {
@@ -8495,7 +8505,11 @@ impl Editor {
             return Some(Task::ready(Ok(())));
         }
 
-        let workspace = self.workspace()?.downgrade();
+        // SUZURI: a notebook's cell is never told its workspace.
+        let workspace = self
+            .workspace()
+            .or_else(|| Workspace::for_window(window, cx))?
+            .downgrade();
         let (buffer, start) = self
             .buffer
             .read(cx)
@@ -12163,6 +12177,11 @@ pub trait SemanticsProvider {
         _position: text::Anchor,
         _cx: &mut App,
     ) -> Option<Task<Option<project::DebuggerHover>>> {
+        None
+    }
+
+    // SUZURI: see `Editor::language_project`.
+    fn project(&self) -> Option<Entity<Project>> {
         None
     }
 

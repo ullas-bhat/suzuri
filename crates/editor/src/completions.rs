@@ -508,7 +508,8 @@ impl Editor {
 
         let snippets = if let Some(provider) = &provider
             && provider.show_snippets()
-            && let Some(project) = self.project()
+            // SUZURI: `language_project`, so that a notebook's cell offers snippets.
+            && let Some(project) = self.language_project()
         {
             let word_trigger = trigger.as_ref().is_some_and(|trigger| {
                 !trigger.is_empty()
@@ -629,7 +630,13 @@ impl Editor {
                         .workspace
                         .as_ref()
                         .and_then(|(workspace, _)| workspace.upgrade())
-                        .map(|workspace| workspace.read(cx).app_state().languages.clone());
+                        .map(|workspace| workspace.read(cx).app_state().languages.clone())
+                        // SUZURI: a notebook's cell is never told its workspace, and without
+                        // the languages the code in documentation has no colors.
+                        .or_else(|| {
+                            let project = editor.language_project()?;
+                            Some(project.read(cx).languages().clone())
+                        });
                     let menu = CompletionsMenu::new(
                         id,
                         requested_source.unwrap_or(if load_provider_completions {

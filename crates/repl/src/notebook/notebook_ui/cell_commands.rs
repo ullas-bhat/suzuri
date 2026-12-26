@@ -510,6 +510,24 @@ pub(super) mod tests {
         });
     }
 
+    #[gpui::test]
+    fn test_rename_box_keeps_enter_and_escape(cx: &mut TestAppContext) {
+        let rename_box = &[
+            "Workspace",
+            "NotebookEditor notebook_mode=edit",
+            "Editor mode=full renaming",
+            "Editor mode=single_line",
+        ];
+        cx.update(|cx| {
+            for (keys, action) in [
+                ("enter", "editor::ConfirmRename"),
+                ("escape", "editor::Cancel"),
+            ] {
+                assert_eq!(default_actions(keys, rename_box, cx), [Some(action); 3]);
+            }
+        });
+    }
+
     /// The kernel picker is drawn inside the notebook, and its query is an editor just
     /// as a cell is, so a notebook binding has to exclude the picker to stay out of it.
     /// When enter did not, it added a line to the query instead of choosing the kernel.

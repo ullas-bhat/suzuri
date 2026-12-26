@@ -793,6 +793,26 @@ impl Editor {
         false
     }
 
+    // SUZURI: for an editor whose semantics provider finds the hints itself, as a notebook's
+    // cell does. The editor cannot tell when those change, so the provider's owner calls this.
+    pub fn refresh_provided_inlay_hints(&mut self, cx: &mut Context<Self>) {
+        // A cell gets its language after its editor is made, and hints can be switched on for
+        // one language only.
+        let settings = inlay_hint_settings(
+            self.selections.newest_anchor().head(),
+            &self.buffer.read(cx).snapshot(cx),
+            cx,
+        );
+        let is_switched = self
+            .inlay_hints
+            .as_ref()
+            .is_some_and(|hints| hints.enabled_in_settings != settings.enabled);
+        if is_switched {
+            self.refresh_inlay_hints(InlayHintRefreshReason::SettingsChange(settings), cx);
+        }
+        self.refresh_inlay_hints(InlayHintRefreshReason::ServerRemoved, cx);
+    }
+
     /// Updates inlay hints for the visible ranges of the singleton buffer(s).
     /// Based on its parameters, either invalidates the previous data, or appends to it.
     pub(crate) fn refresh_inlay_hints(
@@ -825,7 +845,12 @@ impl Editor {
         };
 
         let mut visible_excerpts = self.visible_buffer_ranges(cx);
-        visible_excerpts.retain(|(snapshot, _, _)| self.is_lsp_relevant(snapshot.file(), cx));
+        // SUZURI: a notebook's cell has no file and is not registered with any language server,
+        // but its semantics provider has hints for it.
+        let has_provided_hints = self.project.is_none() && self.language_project().is_some();
+        visible_excerpts.retain(|(snapshot, _, _)| {
+            has_provided_hints || self.is_lsp_relevant(snapshot.file(), cx)
+        });
 
         let mut invalidate_hints_for_buffers = HashSet::default();
         let ignore_previous_fetches = match reason {
@@ -904,7 +929,7 @@ impl Editor {
         for (buffer_snapshot, visible_range, _) in visible_excerpts {
             let buffer_id = buffer_snapshot.remote_id();
 
-            if !self.registered_buffers.contains_key(&buffer_id) {
+            if !has_provided_hints && !self.registered_buffers.contains_key(&buffer_id) {
                 continue;
             }
 

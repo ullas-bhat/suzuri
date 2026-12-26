@@ -254,8 +254,9 @@ fn show_hover(
         .anchor_to_buffer_anchor(anchor)?;
     let buffer = editor.buffer.read(cx).buffer(buffer_position.buffer_id)?;
 
+    // SUZURI: `language_project`, so that code in a hover has its colors in a notebook's cell.
     let language_registry = editor
-        .project()
+        .language_project()
         .map(|project| project.read(cx).languages().clone());
     let debugger_project = editor.project().map(|project| project.downgrade());
     let provider = editor.semantics_provider.clone()?;

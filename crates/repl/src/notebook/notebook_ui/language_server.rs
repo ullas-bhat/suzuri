@@ -1,4 +1,5 @@
-//! Python language support for code cells: completions, hovers and definitions.
+//! Python language support for code cells: completions, hovers, definitions, inlay hints,
+//! underlined problems and renaming.
 //!
 //! Each cell is an editor of its own whose buffer has no file, so no language server
 //! is ever told about it, and one that was told would see each cell as a separate
@@ -11,17 +12,19 @@
 //! editors get providers that translate each request and its response that way.
 
 use super::*;
-use std::{borrow::Cow, cell::RefCell, ops::Range};
+use std::{borrow::Cow, cell::RefCell, ops::Range, time::Duration};
 
 use collections::HashSet;
 use editor::{
     Addon, CompletionContext, CompletionProvider, Editor, GotoDefinitionKind, RenameTarget,
     SelectionEffects, SemanticsProvider, scroll::Autoscroll,
 };
+use futures::future::try_join_all;
 use gpui::{Subscription, WeakEntity, Window};
 use language::{
-    Bias, Buffer, BufferEvent, BufferId, BufferRow, Capability, DiagnosticSourceKind, DiskState,
-    LanguageServerId, Point as TextPoint, ToOffset as _, ToPoint as _, Transaction, range_from_lsp,
+    Bias, Buffer, BufferEvent, BufferId, BufferRow, Capability, Diagnostic, DiagnosticEntry,
+    DiagnosticSet, DiagnosticSourceKind, DiskState, LanguageServerId, Point as TextPoint,
+    ToOffset as _, ToPoint as _, Transaction, range_from_lsp, text_diff,
 };
 use project::{
     Completion, CompletionResponse, CompletionSource, DocumentHighlight, Hover, InlayHint,
@@ -30,12 +33,32 @@ use project::{
         BufferSemanticTokens, CacheInlayHints, DocumentDiagnosticsUpdate, LspStore, LspStoreEvent,
         OpenLspBufferHandle,
     },
+    project_settings::ProjectSettings,
 };
 
 type TextAnchor = language::Anchor;
 
 /// Cell magics whose cell is still Python after its first line.
 const PYTHON_CELL_MAGICS: &[&str] = &["capture", "prun", "python", "python3", "time", "timeit"];
+
+/// Names that IPython defines in every notebook, which a language server cannot know.
+const IPYTHON_NAMES: &[&str] = &["In", "Out", "display", "exit", "get_ipython", "quit"];
+
+/// Complaints that are right about a file and wrong about a notebook, where a cell shows
+/// its last expression, imports are made where they are first needed, and a later cell
+/// redefines what an earlier one tried. The first two are basedpyright's, the rest ruff's.
+const FILE_ONLY_PROBLEMS: &[&str] = &[
+    "reportRedeclaration",
+    "reportUnusedExpression",
+    "B018",
+    "E402",
+    "F704",
+    "F811",
+    "PLE1142",
+];
+
+/// How long typing has to pause before hints and problems are asked for again.
+const REFRESH_DELAY: Duration = Duration::from_millis(300);
 
 pub(super) struct CellsDocument {
     project: WeakEntity<Project>,
@@ -51,10 +74,14 @@ pub(super) struct CellsDocument {
     chosen_environment: Option<SharedString>,
     /// `None` until the environment has been looked at for the current kernel.
     environment_task: Option<Task<()>>,
+    /// The servers whose problems the cells show.
+    problem_sources: HashSet<LanguageServerId>,
+    refresh_task: Task<()>,
 }
 
 struct DocumentCell {
     id: CellId,
+    editor: WeakEntity<Editor>,
     buffer: Entity<Buffer>,
     /// The first of the document's rows that this cell occupies.
     start_row: u32,
@@ -69,7 +96,7 @@ struct DocumentCell {
 struct OpenDocument {
     buffer: Entity<Buffer>,
     _language_servers: OpenLspBufferHandle,
-    _diagnostics: Subscription,
+    _subscriptions: [Subscription; 3],
 }
 
 /// A cell's text as the language server should see it: with the lines that only
@@ -106,7 +133,12 @@ fn python_text(source: &str) -> CellText {
             .is_some_and(|rest| rest.starts_with(|c: char| c == '%' || c.is_alphabetic()))
             || (code.starts_with('!') && !code.starts_with("!="))
             || code.starts_with('?');
-        if is_magic {
+        if let Some(start) = shell_assignment(line) {
+            // `[]` keeps the name defined, as something to loop over.
+            text.push_str(&line[..start]);
+            text.push_str("[]#");
+            text.push_str(&line[start + 3..]);
+        } else if is_magic {
             text.push_str(indentation);
             text.push('#');
             text.push_str(&code[1..]);
@@ -127,6 +159,39 @@ fn python_text(source: &str) -> CellText {
         text,
         is_python: true,
     }
+}
+
+/// Where the command starts in a line such as `files = !ls` or `t = %timeit -o f()`.
+fn shell_assignment(line: &str) -> Option<usize> {
+    let (names, value) = line.split_once('=')?;
+    let are_names = !names.trim().is_empty()
+        && names
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | ',' | ' ' | '\t'));
+    let command = value.trim_start();
+    let first_characters = command.as_bytes().get(..3)?;
+    let is_command = are_names
+        && matches!(first_characters[0], b'!' | b'%')
+        && first_characters[1] != b'='
+        && first_characters.is_ascii();
+    is_command.then(|| line.len() - command.len())
+}
+
+/// Whether a problem would be one in a file, but is not in a notebook.
+fn is_file_only_problem(diagnostic: &Diagnostic, code: &str) -> bool {
+    if let Some(lsp::NumberOrString::String(rule)) = &diagnostic.code
+        && FILE_ONLY_PROBLEMS.contains(&rule.as_str())
+    {
+        return true;
+    }
+    let message = diagnostic.message.as_str();
+    // Cells can use `await` outside of a function. Neither ty nor basedpyright gives this
+    // a code of its own.
+    let is_top_level_await = (message.contains("await") || message.contains("async"))
+        && (message.contains("outside of") || message.contains("only within async"));
+    let is_ipython_name = IPYTHON_NAMES.contains(&code)
+        && (message.contains("not defined") || message.contains("ndefined name"));
+    is_top_level_await || is_ipython_name
 }
 
 impl NotebookEditor {
@@ -150,6 +215,8 @@ impl NotebookEditor {
             kernel_python: None,
             chosen_environment: None,
             environment_task: None,
+            problem_sources: HashSet::default(),
+            refresh_task: Task::ready(()),
         }));
         cx.observe_self(|this, cx| this.update_cells_document(cx))
             .detach();
@@ -309,6 +376,7 @@ impl CellsDocument {
                     self.attach_to_editor(&editor, cx);
                     DocumentCell {
                         id,
+                        editor: editor.downgrade(),
                         _subscription: cx.subscribe(&buffer, Self::handle_cell_event),
                         buffer,
                         start_row: 0,
@@ -485,6 +553,36 @@ impl CellsDocument {
                 self.update_environment(cx);
             }
         }
+        self.refresh_when_idle(cx);
+    }
+
+    /// Asks again for what the cells show without being asked: hints and problems. All
+    /// cells do, because an edit in one can change them in the others.
+    fn refresh_when_idle(&mut self, cx: &mut Context<Self>) {
+        self.refresh_task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(REFRESH_DELAY).await;
+            let problems = this.update(cx, |this, cx| {
+                for cell in &this.cells {
+                    cell.editor
+                        .update(cx, |editor, cx| editor.refresh_provided_inlay_hints(cx))
+                        .ok();
+                }
+                let pull_problems = ProjectSettings::get_global(cx)
+                    .diagnostics
+                    .lsp_pull_diagnostics
+                    .enabled;
+                let document = this.document.as_ref().filter(|_| pull_problems)?;
+                let buffer = document.buffer.clone();
+                let lsp_store = this.project.upgrade()?.read(cx).lsp_store();
+                // Servers that send problems unasked are not affected by this.
+                Some(lsp_store.update(cx, |lsp_store, cx| {
+                    lsp_store.pull_diagnostics_for_buffer(buffer, cx)
+                }))
+            });
+            if let Ok(Some(problems)) = problems {
+                problems.await.log_err();
+            }
+        });
     }
 
     fn open_document(
@@ -537,42 +635,244 @@ impl CellsDocument {
             worktree_id: notebook_path.worktree_id,
             path,
         };
-        let lsp_store = project.read(cx).lsp_store();
-        // The project would list problems under a file that does not exist.
-        let diagnostics = cx.subscribe(&lsp_store, move |_, lsp_store, event, cx| {
-            if let LspStoreEvent::DiagnosticsUpdated { server_id, paths } = event
-                && paths.contains(&project_path)
-            {
-                lsp_store.update(cx, |lsp_store, cx| {
-                    lsp_store
-                        .merge_lsp_diagnostics(
-                            DiagnosticSourceKind::Pushed,
-                            vec![DocumentDiagnosticsUpdate {
-                                diagnostics: lsp::PublishDiagnosticsParams::new(
-                                    uri.clone(),
-                                    Vec::new(),
-                                    None,
-                                ),
-                                result_id: None,
-                                registration_id: None,
-                                server_id: *server_id,
-                                disk_based_sources: Cow::Borrowed(&[]),
-                            }],
-                            |_, _, _| false,
-                            cx,
-                        )
-                        .log_err();
-                });
-            }
-        });
+        let subscriptions = [
+            cx.subscribe(&buffer, |this, _, event, cx| {
+                if matches!(event, BufferEvent::DiagnosticsUpdated) {
+                    this.show_problems(cx);
+                }
+            }),
+            cx.subscribe(&project.read(cx).lsp_store(), {
+                move |this, lsp_store, event, cx| match event {
+                    LspStoreEvent::DiagnosticsUpdated { server_id, paths }
+                        if paths.contains(&project_path) =>
+                    {
+                        this.unlist_problems(*server_id, &project_path, &uri, &lsp_store, cx);
+                    }
+                    LspStoreEvent::RefreshInlayHints { .. } => {
+                        if let Some(document) = &this.document {
+                            let id = document.buffer.read(cx).remote_id();
+                            lsp_store
+                                .update(cx, |lsp_store, _| lsp_store.invalidate_inlay_hints(&[id]));
+                            this.refresh_when_idle(cx);
+                        }
+                    }
+                    _ => {}
+                }
+            }),
+            cx.subscribe(&project, |this, _, event, cx| {
+                let is_affected = match event {
+                    project::Event::LanguageServerBufferRegistered { buffer_id, .. } => this
+                        .document
+                        .as_ref()
+                        .is_some_and(|document| document.buffer.read(cx).remote_id() == *buffer_id),
+                    project::Event::LanguageServerRemoved(_) => true,
+                    _ => false,
+                };
+                if is_affected {
+                    this.refresh_when_idle(cx);
+                }
+            }),
+        ];
         let language_servers = project.update(cx, |project, cx| {
             project.register_buffer_with_language_servers(&buffer, cx)
         });
         Some(OpenDocument {
             buffer,
             _language_servers: language_servers,
-            _diagnostics: diagnostics,
+            _subscriptions: subscriptions,
         })
+    }
+
+    /// Takes the document's problems off the project's list, which would show them under a
+    /// file that does not exist. They stay on the document, from where the cells get them.
+    fn unlist_problems(
+        &self,
+        server_id: LanguageServerId,
+        path: &ProjectPath,
+        uri: &lsp::Uri,
+        lsp_store: &Entity<LspStore>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(document) = &self.document else {
+            return;
+        };
+        let summary = lsp_store.read(cx).diagnostic_summary_for_path(path, cx);
+        // Taking them off the list reports a change to the list, which ends up here again.
+        if summary.error_count == 0 && summary.warning_count == 0 {
+            return;
+        }
+        let problems = document
+            .buffer
+            .read(cx)
+            .buffer_diagnostics(Some(server_id))
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        // There is no way to change only the list, so this clears the document as well and
+        // then puts its problems back.
+        lsp_store.update(cx, |lsp_store, cx| {
+            lsp_store
+                .merge_lsp_diagnostics(
+                    DiagnosticSourceKind::Pushed,
+                    vec![DocumentDiagnosticsUpdate {
+                        diagnostics: lsp::PublishDiagnosticsParams::new(
+                            uri.clone(),
+                            Vec::new(),
+                            None,
+                        ),
+                        result_id: None,
+                        registration_id: None,
+                        server_id,
+                        disk_based_sources: Cow::Borrowed(&[]),
+                    }],
+                    |_, _, _| false,
+                    cx,
+                )
+                .log_err();
+        });
+        document.buffer.update(cx, |buffer, cx| {
+            let problems = DiagnosticSet::from_sorted_entries(problems, buffer);
+            buffer.update_diagnostics(server_id, problems, cx);
+        });
+    }
+
+    /// Gives each cell the problems found in its part of the document.
+    fn show_problems(&mut self, cx: &mut Context<Self>) {
+        let Some(document) = &self.document else {
+            return;
+        };
+        let document = document.buffer.read(cx).snapshot();
+        let mut problems: HashMap<(LanguageServerId, usize), Vec<_>> = HashMap::default();
+        for (server_id, group) in document.diagnostic_groups(None) {
+            self.problem_sources.insert(server_id);
+            let mut group_cell = None;
+            let primary = group.entries.get(group.primary_ix);
+            // The primary problem decides which cell the group is in. The editor cannot show
+            // a group without one.
+            for entry in primary.into_iter().chain(&group.entries) {
+                let range =
+                    entry.range.start.to_point(&document)..entry.range.end.to_point(&document);
+                let Some(index) = self.cell_index_at(range.start) else {
+                    continue;
+                };
+                if entry.diagnostic.is_primary && group_cell.is_none() {
+                    group_cell = Some(index);
+                } else if entry.diagnostic.is_primary || group_cell != Some(index) {
+                    continue;
+                }
+                let Some(cell) = self.cells.get(index) else {
+                    continue;
+                };
+                let code = document.text_for_range(range.clone()).collect::<String>();
+                if !cell.is_python
+                    || !self.is_cells_own_line(cell, range.start.row, cx)
+                    || is_file_only_problem(entry.diagnostic, &code)
+                {
+                    // Also leaves out the rest of the group.
+                    break;
+                }
+                let Some((_, range)) = self.cell_range(range, cx) else {
+                    break;
+                };
+                let buffer = cell.buffer.read(cx);
+                let range = range.start.to_point(buffer)..range.end.to_point(buffer);
+                let range = buffer.point_to_point_utf16(range.start)
+                    ..buffer.point_to_point_utf16(range.end);
+                problems
+                    .entry((server_id, index))
+                    .or_default()
+                    .push(DiagnosticEntry::new(range, entry.diagnostic.clone()));
+            }
+        }
+
+        for (index, cell) in self.cells.iter().enumerate() {
+            for server_id in &self.problem_sources {
+                let problems = problems.remove(&(*server_id, index)).unwrap_or_default();
+                cell.buffer.update(cx, |buffer, cx| {
+                    if problems.is_empty() && buffer.buffer_diagnostics(Some(*server_id)).is_empty()
+                    {
+                        return;
+                    }
+                    let problems = DiagnosticSet::new(problems, buffer);
+                    buffer.update_diagnostics(*server_id, problems, cx);
+                });
+            }
+        }
+    }
+
+    fn cell_index_at(&self, point: TextPoint) -> Option<usize> {
+        let index = self
+            .cells
+            .partition_point(|cell| cell.start_row <= point.row)
+            .checked_sub(1)?;
+        let cell = self.cells.get(index)?;
+        (point.row < cell.start_row + cell.row_count).then_some(index)
+    }
+
+    /// Whether the server saw a line as it is in the cell, not one of the stand-ins that
+    /// `python_text` makes for what only IPython understands.
+    fn is_cells_own_line(&self, cell: &DocumentCell, document_row: u32, cx: &App) -> bool {
+        let Some(row) = document_row.checked_sub(cell.start_row) else {
+            return false;
+        };
+        let buffer = cell.buffer.read(cx);
+        if row > buffer.max_point().row {
+            return false;
+        }
+        let line = TextPoint::new(row, 0)..TextPoint::new(row, buffer.line_len(row));
+        let line = buffer.text_for_range(line).collect::<String>();
+        cell.text.split('\n').nth(row as usize) == Some(line.as_str())
+    }
+
+    fn hint_in_cell(
+        &self,
+        mut hint: InlayHint,
+        buffer: &Entity<Buffer>,
+        cx: &App,
+    ) -> Option<InlayHint> {
+        let point = hint
+            .position
+            .to_point(self.document.as_ref()?.buffer.read(cx));
+        let cell = self.cells.get(self.cell_index_at(point)?)?;
+        if cell.buffer != *buffer || !self.is_cells_own_line(cell, point.row, cx) {
+            return None;
+        }
+        let point = TextPoint::new(point.row - cell.start_row, point.column);
+        let buffer = buffer.read(cx);
+        hint.position = buffer.anchor_at(buffer.clip_point(point, Bias::Left), hint.position.bias);
+        // Their positions are in the document.
+        hint.text_edits = None;
+        Some(hint)
+    }
+
+    /// Makes the changes in the cells that a rename made in the document. The two have the
+    /// same line lengths, so what changed in one is at the same place in the other.
+    fn rename_in_cells(&mut self, cx: &mut Context<Self>) {
+        let Some(document) = &self.document else {
+            return;
+        };
+        let document = document.buffer.read(cx).text();
+        let renamed_lines = document.split('\n').collect::<Vec<_>>();
+        let mut changes = Vec::new();
+        for cell in &self.cells {
+            let rows = cell.start_row as usize..(cell.start_row + cell.row_count) as usize;
+            let Some(renamed) = renamed_lines.get(rows) else {
+                return;
+            };
+            let edits = text_diff(&cell.text, &renamed.join("\n"));
+            if !edits.is_empty() {
+                changes.push((cell.buffer.clone(), edits));
+            }
+        }
+        for (buffer, edits) in changes {
+            buffer.update(cx, |buffer, cx| {
+                buffer.finalize_last_transaction();
+                buffer.start_transaction();
+                buffer.edit(edits, None, cx);
+                buffer.end_transaction(cx);
+                buffer.finalize_last_transaction();
+            });
+        }
     }
 
     fn document_position(
@@ -603,14 +903,7 @@ impl CellsDocument {
         range: Range<TextPoint>,
         cx: &App,
     ) -> Option<(&DocumentCell, Range<TextAnchor>)> {
-        let index = self
-            .cells
-            .partition_point(|cell| cell.start_row <= range.start.row)
-            .checked_sub(1)?;
-        let cell = self.cells.get(index)?;
-        if range.start.row >= cell.start_row + cell.row_count {
-            return None;
-        }
+        let cell = self.cells.get(self.cell_index_at(range.start)?)?;
         let buffer = cell.buffer.read(cx);
         let to_cell = |point: TextPoint| {
             let point = if point.row >= cell.start_row + cell.row_count {
@@ -1007,6 +1300,10 @@ impl CompletionProvider for CellLanguageProvider {
 }
 
 impl SemanticsProvider for CellLanguageProvider {
+    fn project(&self) -> Option<Entity<Project>> {
+        self.project.upgrade()
+    }
+
     fn hover(
         &self,
         buffer: &Entity<Buffer>,
@@ -1092,6 +1389,133 @@ impl SemanticsProvider for CellLanguageProvider {
         }))
     }
 
+    fn supports_inlay_hints(&self, _: &Entity<Buffer>, cx: &mut App) -> bool {
+        let (Some(project), Some(document)) = (self.project.upgrade(), self.document_buffer(cx))
+        else {
+            return false;
+        };
+        SemanticsProvider::supports_inlay_hints(&project.downgrade(), &document, cx)
+    }
+
+    /// A cell's hints are always asked for together, as they are few.
+    fn applicable_inlay_chunks(
+        &self,
+        buffer: &Entity<Buffer>,
+        _: &[Range<TextAnchor>],
+        cx: &mut App,
+    ) -> Vec<Range<BufferRow>> {
+        vec![all_rows(buffer, cx)]
+    }
+
+    /// The project drops the hints it has for the document when its text changes.
+    fn invalidate_inlay_hints(&self, _: &HashSet<BufferId>, _: &mut App) {}
+
+    fn inlay_hints(
+        &self,
+        _: InvalidationStrategy,
+        buffer: Entity<Buffer>,
+        _: Vec<Range<TextAnchor>>,
+        known_chunks: Option<(clock::Global, HashSet<Range<BufferRow>>)>,
+        cx: &mut App,
+    ) -> Option<HashMap<Range<BufferRow>, Task<Result<CacheInlayHints>>>> {
+        let rows = all_rows(&buffer, cx);
+        if let Some((version, chunks)) = known_chunks
+            && chunks.contains(&rows)
+            && !buffer.read(cx).version().changed_since(&version)
+        {
+            return None;
+        }
+
+        let cells = self.document.upgrade()?;
+        let lsp_store = self.lsp_store(cx)?;
+        let range = cells.update(cx, |cells, cx| {
+            cells.update_text(cx);
+            let cell = cells.cells.iter().find(|cell| cell.buffer == buffer)?;
+            let document = cells.document.as_ref()?.buffer.clone();
+            let text = document.read(cx);
+            let last_row = (cell.start_row + cell.row_count).checked_sub(1)?;
+            let start = text.anchor_before(TextPoint::new(cell.start_row, 0));
+            let end = text.anchor_after(TextPoint::new(last_row, text.line_len(last_row)));
+            cell.is_python.then_some((document, start..end))
+        });
+        let requests = range.map(|(document, range)| {
+            lsp_store.update(cx, |lsp_store, cx| {
+                // The project remembers the answers, so cells that share a part of the
+                // document cause one request.
+                lsp_store.inlay_hints(InvalidationStrategy::None, document, vec![range], None, cx)
+            })
+        });
+        // A cell without hints has to say so, or the editor keeps the ones it shows.
+        let hints = cx.spawn(async move |cx| {
+            let responses = try_join_all(requests.unwrap_or_default().into_values()).await?;
+            Ok(cells.read_with(cx, |cells, cx| {
+                let mut hints_in_cell = CacheInlayHints::default();
+                for (server_id, hints) in responses.into_iter().flatten() {
+                    hints_in_cell.entry(server_id).or_default().extend(
+                        hints.into_iter().filter_map(|(id, hint)| {
+                            Some((id, cells.hint_in_cell(hint, &buffer, cx)?))
+                        }),
+                    );
+                }
+                hints_in_cell
+            }))
+        });
+        Some(HashMap::from_iter([(rows, hints)]))
+    }
+
+    fn range_for_rename(
+        &self,
+        buffer: &Entity<Buffer>,
+        position: TextAnchor,
+        cx: &mut App,
+    ) -> Task<Result<Option<RenameTarget>>> {
+        let Some((cells, document, position)) = self.document_position(buffer, position, cx) else {
+            return Task::ready(Ok(None));
+        };
+        let target = SemanticsProvider::range_for_rename(&self.project, &document, position, cx);
+        let buffer = buffer.clone();
+        cx.spawn(async move |cx| {
+            let Some(mut target) = target.await? else {
+                return Ok(None);
+            };
+            let range = cells.read_with(cx, |cells, cx| {
+                cells.range_in_cell(&target.range, &buffer, cx)
+            });
+            Ok(range.map(|range| {
+                target.range = range;
+                target
+            }))
+        })
+    }
+
+    fn perform_rename(
+        &self,
+        buffer: &Entity<Buffer>,
+        position: TextAnchor,
+        new_name: String,
+        language_server_id: Option<LanguageServerId>,
+        cx: &mut App,
+    ) -> Option<Task<Result<ProjectTransaction>>> {
+        let (cells, document, position) = self.document_position(buffer, position, cx)?;
+        let renamed = SemanticsProvider::perform_rename(
+            &self.project,
+            &document,
+            position,
+            new_name,
+            language_server_id,
+            cx,
+        )?;
+        Some(cx.spawn(async move |cx| {
+            let mut transaction = renamed.await?;
+            if transaction.0.remove(&document).is_some() {
+                cells.update(cx, |cells, cx| cells.rename_in_cells(cx));
+            }
+            // What is left are the project's files, which the editor opens for review. The
+            // cells are in view already.
+            Ok(transaction)
+        }))
+    }
+
     // Not offered in cells.
 
     fn inline_values(
@@ -1103,28 +1527,6 @@ impl SemanticsProvider for CellLanguageProvider {
         None
     }
 
-    fn applicable_inlay_chunks(
-        &self,
-        _: &Entity<Buffer>,
-        _: &[Range<TextAnchor>],
-        _: &mut App,
-    ) -> Vec<Range<BufferRow>> {
-        Vec::new()
-    }
-
-    fn invalidate_inlay_hints(&self, _: &HashSet<BufferId>, _: &mut App) {}
-
-    fn inlay_hints(
-        &self,
-        _: InvalidationStrategy,
-        _: Entity<Buffer>,
-        _: Vec<Range<TextAnchor>>,
-        _: Option<(clock::Global, HashSet<Range<BufferRow>>)>,
-        _: &mut App,
-    ) -> Option<HashMap<Range<BufferRow>, Task<Result<CacheInlayHints>>>> {
-        None
-    }
-
     fn semantic_tokens(
         &self,
         _: Entity<Buffer>,
@@ -1133,33 +1535,13 @@ impl SemanticsProvider for CellLanguageProvider {
         None
     }
 
-    fn supports_inlay_hints(&self, _: &Entity<Buffer>, _: &mut App) -> bool {
-        false
-    }
-
     fn supports_semantic_tokens(&self, _: &Entity<Buffer>, _: &mut App) -> bool {
         false
     }
+}
 
-    fn range_for_rename(
-        &self,
-        _: &Entity<Buffer>,
-        _: TextAnchor,
-        _: &mut App,
-    ) -> Task<Result<Option<RenameTarget>>> {
-        Task::ready(Ok(None))
-    }
-
-    fn perform_rename(
-        &self,
-        _: &Entity<Buffer>,
-        _: TextAnchor,
-        _: String,
-        _: Option<LanguageServerId>,
-        _: &mut App,
-    ) -> Option<Task<Result<ProjectTransaction>>> {
-        None
-    }
+fn all_rows(buffer: &Entity<Buffer>, cx: &App) -> Range<BufferRow> {
+    0..buffer.read(cx).max_point().row + 1
 }
 
 #[cfg(test)]
@@ -1182,6 +1564,11 @@ mod tests {
             // Python that only looks like a magic.
             ("x = (a\n  % b\n  != c)", "x = (a\n  % b\n  != c)"),
             ("%%time\nx = 1", "#%time\nx = 1"),
+            ("files, n = !ls -l", "files, n = []# -l"),
+            ("x = %timeit f()", "x = []#meit f()"),
+            // Python that only looks like a command.
+            ("x == y != z", "x == y != z"),
+            ("x = !é", "x = !é"),
         ] {
             let result = python_text(source);
             assert_eq!(result.text, expected);
@@ -1219,6 +1606,11 @@ mod tests {
                     }),
                     definition_provider: Some(lsp::OneOf::Left(true)),
                     signature_help_provider: Some(Default::default()),
+                    inlay_hint_provider: Some(lsp::OneOf::Left(true)),
+                    rename_provider: Some(lsp::OneOf::Left(true)),
+                    diagnostic_provider: Some(lsp::DiagnosticServerCapabilities::Options(
+                        Default::default(),
+                    )),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -1326,6 +1718,303 @@ mod tests {
         project.read_with(cx, |project, cx| {
             assert_eq!(project.diagnostic_summary(false, cx).error_count, 0);
         });
+    }
+
+    #[gpui::test]
+    async fn suzuri_problems_are_underlined_in_their_cell(cx: &mut TestAppContext) {
+        let (project, notebook, mut server, cx) = open_python_notebook(
+            &[
+                "x: int = 'a'",
+                "%%bash\nls",
+                "f = !ls\nawait g()\ndisplay(y)\nx",
+            ],
+            cx,
+        )
+        .await;
+        let uri = server
+            .receive_notification::<lsp::notification::DidOpenTextDocument>()
+            .await
+            .text_document
+            .uri;
+        let problem = |range, message: &str, code: Option<&str>| lsp::Diagnostic {
+            range,
+            severity: Some(lsp::DiagnosticSeverity::ERROR),
+            code: code.map(|code| lsp::NumberOrString::String(code.to_string())),
+            message: lsp::DiagnosticMessage::String(message.to_string()),
+            ..Default::default()
+        };
+        let problems = vec![
+            problem(lsp_range(0, 9, 12), "not an int", None),
+            // On a line that the server sees differently.
+            problem(lsp_range(3, 0, 1), "unused", None),
+            problem(
+                lsp_range(4, 0, 9),
+                "`await` outside of an asynchronous function",
+                Some("invalid-syntax"),
+            ),
+            problem(
+                lsp_range(5, 0, 7),
+                "Name `display` used when not defined",
+                Some("unresolved-reference"),
+            ),
+            problem(
+                lsp_range(5, 8, 9),
+                "Name `y` used when not defined",
+                Some("unresolved-reference"),
+            ),
+            problem(
+                lsp_range(6, 0, 1),
+                "Expression value is unused",
+                Some("reportUnusedExpression"),
+            ),
+        ];
+        let shown = |index: usize, cx: &mut VisualTestContext| {
+            cell_editor(&notebook, index, cx).read_with(cx, |editor, cx| {
+                let buffer = editor.buffer().read(cx).as_singleton().unwrap();
+                let buffer = buffer.read(cx);
+                buffer
+                    .buffer_diagnostics(None)
+                    .into_iter()
+                    .map(|entry| {
+                        let start = entry.range.start.to_point(buffer);
+                        let end = entry.range.end.to_point(buffer);
+                        (start.row, start.column..end.column)
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+
+        server.notify::<lsp::notification::PublishDiagnostics>(lsp::PublishDiagnosticsParams::new(
+            uri.clone(),
+            problems,
+            None,
+        ));
+        cx.run_until_parked();
+        assert_eq!(shown(0, cx), [(0, 9..12)]);
+        assert_eq!(shown(1, cx), []);
+        assert_eq!(shown(2, cx), [(2, 8..9)]);
+        project.read_with(cx, |project, cx| {
+            assert_eq!(project.diagnostic_summary(false, cx).error_count, 0);
+        });
+        notebook.read_with(cx, |notebook, cx| {
+            assert!(!notebook.is_dirty(cx), "problems are not edits");
+        });
+
+        server.notify::<lsp::notification::PublishDiagnostics>(lsp::PublishDiagnosticsParams::new(
+            uri,
+            Vec::new(),
+            None,
+        ));
+        cx.run_until_parked();
+        assert_eq!(shown(0, cx), []);
+        assert_eq!(shown(2, cx), []);
+    }
+
+    #[gpui::test]
+    async fn suzuri_problems_are_asked_for_after_an_edit(cx: &mut TestAppContext) {
+        let (project, notebook, server, cx) = open_python_notebook(&["x = 1", "y"], cx).await;
+        let document = document(&notebook, cx);
+        let text = Arc::new(std::sync::Mutex::new(String::new()));
+        // Finds a problem in every line that says `bad`, and answers a second question
+        // about the same text with "unchanged", as ty does.
+        server.set_request_handler::<lsp::request::DocumentDiagnosticRequest, _, _>({
+            let text = text.clone();
+            move |params, _| {
+                let text = text.lock().unwrap().clone();
+                let report = if params.previous_result_id.as_ref() == Some(&text) {
+                    lsp::DocumentDiagnosticReport::Unchanged(
+                        lsp::RelatedUnchangedDocumentDiagnosticReport {
+                            related_documents: None,
+                            unchanged_document_diagnostic_report:
+                                lsp::UnchangedDocumentDiagnosticReport { result_id: text },
+                        },
+                    )
+                } else {
+                    let items = text
+                        .lines()
+                        .enumerate()
+                        .filter(|(_, line)| *line == "bad")
+                        .map(|(row, _)| lsp::Diagnostic {
+                            range: lsp_range(row as u32, 0, 3),
+                            severity: Some(lsp::DiagnosticSeverity::ERROR),
+                            message: lsp::DiagnosticMessage::String("bad".to_string()),
+                            ..Default::default()
+                        })
+                        .collect();
+                    lsp::DocumentDiagnosticReport::Full(lsp::RelatedFullDocumentDiagnosticReport {
+                        related_documents: None,
+                        full_document_diagnostic_report: lsp::FullDocumentDiagnosticReport {
+                            result_id: Some(text),
+                            items,
+                        },
+                    })
+                };
+                async move { Ok(lsp::DocumentDiagnosticReportResult::Report(report)) }
+            }
+        });
+        let mut problem_counts = |cx: &mut VisualTestContext| {
+            *text.lock().unwrap() = document.read_with(cx, |document, _| document.text());
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            project.read_with(cx, |project, cx| {
+                assert_eq!(project.diagnostic_summary(false, cx).error_count, 0);
+            });
+            [0, 1].map(|index| {
+                cell_editor(&notebook, index, cx).read_with(cx, |editor, cx| {
+                    let buffer = editor.buffer().read(cx).as_singleton().unwrap();
+                    buffer.read(cx).buffer_diagnostics(None).len()
+                })
+            })
+        };
+
+        edit_cell(&notebook, 1, "bad", cx);
+        assert_eq!(problem_counts(cx), [0, 1]);
+        let cells = notebook.read_with(cx, |notebook, _| notebook.cells_document.clone().unwrap());
+        cells.update(cx, |cells, cx| cells.refresh_when_idle(cx));
+        assert_eq!(problem_counts(cx), [0, 1], "unchanged problems stay");
+        edit_cell(&notebook, 0, "bad", cx);
+        assert_eq!(problem_counts(cx), [1, 1]);
+        edit_cell(&notebook, 1, "good", cx);
+        assert_eq!(problem_counts(cx), [1, 0]);
+    }
+
+    #[gpui::test]
+    async fn suzuri_inlay_hints_appear_in_their_cell(cx: &mut TestAppContext) {
+        let (_, notebook, server, cx) =
+            open_python_notebook(&["def f(a): pass", "x = f(1)"], cx).await;
+        // Marks every assignment with the number of lines above it.
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let document = document(&notebook, cx);
+        let text = Arc::new(std::sync::Mutex::new(String::new()));
+        server.set_request_handler::<lsp::request::InlayHintRequest, _, _>({
+            let (requests, text) = (requests.clone(), text.clone());
+            move |_, _| {
+                requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let hints = text
+                    .lock()
+                    .unwrap()
+                    .lines()
+                    .enumerate()
+                    .filter(|(_, line)| line.starts_with("x ="))
+                    .map(|(row, _)| lsp::InlayHint {
+                        position: lsp::Position::new(row as u32, 1),
+                        label: lsp::InlayHintLabel::String(format!(": T{row}")),
+                        kind: Some(lsp::InlayHintKind::TYPE),
+                        text_edits: None,
+                        tooltip: None,
+                        padding_left: None,
+                        padding_right: None,
+                        data: None,
+                    })
+                    .collect();
+                async move { Ok(Some(hints)) }
+            }
+        });
+        // Only an editor that has been drawn asks for hints.
+        for index in [0, 1] {
+            let editor = cell_editor(&notebook, index, cx);
+            cx.draw(
+                gpui::Point::default(),
+                gpui::size(px(500.), px(300.)),
+                |_, _| gpui::div().size_full().child(editor),
+            );
+        }
+        let shown = |index: usize, cx: &mut VisualTestContext| {
+            *text.lock().unwrap() = document.read_with(cx, |document, _| document.text());
+            cx.executor().advance_clock(Duration::from_secs(2));
+            cx.run_until_parked();
+            cell_editor(&notebook, index, cx).update(cx, |editor, cx| editor.display_text(cx))
+        };
+        assert_eq!(shown(1, cx), "x = f(1)", "hints are off by default");
+
+        cx.update(|_, cx| {
+            cx.update_global(|store: &mut settings::SettingsStore, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .project
+                        .all_languages
+                        .languages
+                        .0
+                        .entry("Python".into())
+                        .or_default()
+                        .inlay_hints
+                        .get_or_insert_default()
+                        .enabled = Some(true);
+                });
+            })
+        });
+        assert_eq!(shown(1, cx), "x: T1 = f(1)");
+        assert_eq!(shown(0, cx), "def f(a): pass");
+
+        // The other cell's hints are asked for again, and replace the old ones.
+        requests.store(0, std::sync::atomic::Ordering::SeqCst);
+        edit_cell(&notebook, 0, "def f(a):\n    pass", cx);
+        assert_eq!(shown(1, cx), "x: T2 = f(1)");
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        edit_cell(&notebook, 1, "%%bash\nx = 1", cx);
+        assert_eq!(shown(1, cx), "%%bash\nx = 1");
+    }
+
+    #[gpui::test]
+    async fn suzuri_rename_changes_every_cell(cx: &mut TestAppContext) {
+        let (_, notebook, server, cx) = open_python_notebook(
+            &[
+                "%matplotlib inline\ndef old(a): pass",
+                "# old",
+                "é = old(old)",
+            ],
+            cx,
+        )
+        .await;
+        server.set_request_handler::<lsp::request::Rename, _, _>(|params, _| async move {
+            let position = params.text_document_position;
+            assert_eq!(position.position, lsp::Position::new(3, 4));
+            let edits = [(1, 4), (3, 4), (3, 8)].map(|(row, start)| {
+                lsp::TextEdit::new(lsp_range(row, start, start + 3), params.new_name.clone())
+            });
+            Ok(Some(lsp::WorkspaceEdit {
+                changes: Some([(position.text_document.uri, edits.to_vec())].into()),
+                ..Default::default()
+            }))
+        });
+        let provider = cx.update(|_, cx| {
+            let document = notebook.read(cx).cells_document.as_ref().unwrap();
+            CellLanguageProvider {
+                document: document.downgrade(),
+                project: document.read(cx).project.clone(),
+            }
+        });
+        let buffer = cell_editor(&notebook, 2, cx).read_with(cx, |editor, cx| {
+            editor.buffer().read(cx).as_singleton().unwrap()
+        });
+        let renamed = cx.update(|_, cx| {
+            let position = buffer.read(cx).anchor_before(TextPoint::new(0, 5));
+            provider
+                .perform_rename(&buffer, position, "new_name".to_string(), None, cx)
+                .unwrap()
+        });
+        // The editor would open a tab for whatever this holds.
+        assert!(renamed.await.unwrap().0.is_empty());
+        cx.run_until_parked();
+        let renamed = [
+            "%matplotlib inline\ndef new_name(a): pass",
+            "# old",
+            "é = new_name(new_name)",
+        ];
+        assert_eq!(super::disk_sync::tests::sources(&notebook, cx), renamed);
+        assert_eq!(
+            document_text(&notebook, cx),
+            format!("{}\n", renamed.join("\n")).replace("%mat", "#mat")
+        );
+
+        cell_editor(&notebook, 2, cx).update_in(cx, |editor, window, cx| {
+            editor.undo(&Default::default(), window, cx)
+        });
+        assert_eq!(
+            super::disk_sync::tests::sources(&notebook, cx)[2],
+            "é = old(old)"
+        );
     }
 
     #[gpui::test]

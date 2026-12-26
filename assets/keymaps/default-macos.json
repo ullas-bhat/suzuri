@@ -1856,6 +1856,14 @@
       "escape": "editor::Cancel",
     },
   },
+  // The box for a symbol's new name is an editor inside the cell's editor.
+  {
+    "context": "NotebookEditor > Editor && renaming > Editor",
+    "bindings": {
+      "enter": "editor::ConfirmRename",
+      "escape": "editor::Cancel",
+    },
+  },
   // SUZURI: end
   // SUZURI: begin. Jupyter's classic command-mode keys. `!Editor` keeps them out of the
   // kernel picker's query, which can be open in command mode.
