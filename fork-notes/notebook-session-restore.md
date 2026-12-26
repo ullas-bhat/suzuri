@@ -24,7 +24,7 @@ so there is nothing to keep out of Git.
 | File | Change |
 | --- | --- |
 | `crates/repl/src/notebook/notebook_ui/session_restore.rs` | New. All of the logic, the tables and the tests. |
-| `crates/repl/src/notebook/notebook_ui.rs` | Marked `SUZURI:`: the module, its `init`, the `session` field, and one call in `render`. |
+| `crates/repl/src/notebook/notebook_ui.rs` | Marked `SUZURI:`: the module, its `init`, the `session` field, and one call each in `new` and `render`. |
 | `crates/repl/src/notebook/notebook_ui/disk_sync.rs` | `file_changed_while_closed`, which makes a restored notebook report a conflict when its file changed meanwhile. |
 | `crates/repl/src/notebook/notebook_ui/sections.rs` | `closed_cells` and `close_cells`, to store and restore collapsed sections and hidden cells. |
 | `crates/repl/src/notebook/cell.rs` | `outputs_revision`, and a way to get a cell without copying its outputs. |
@@ -33,7 +33,9 @@ so there is nothing to keep out of Git.
 
 ## Details that are easy to break
 
-- Changes are stored at most once a second, so a force quit can lose the last second or so.
+- Changes are stored at most once a second, and at once when the window loses the focus.
+  macOS gives no notice of a force quit, but opening its Force Quit window takes the focus.
+  Only an app that is frozen, or killed while typing, can lose the last second or so.
 - Every change to a code cell's `outputs` must raise `outputs_revision`. Otherwise the
   change is not stored.
 - Outputs are stored per cell and only when they changed. A Plotly figure is megabytes,

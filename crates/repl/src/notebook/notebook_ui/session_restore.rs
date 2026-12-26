@@ -127,6 +127,33 @@ struct OutputsUpdate {
 }
 
 impl NotebookEditor {
+    /// Stores the notebook at once when its window stops being the active one.
+    ///
+    /// macOS gives an app no notice of a force quit, but the Force Quit window, the Dock
+    /// and Activity Monitor all take the focus first. So does switching to another app.
+    pub(super) fn save_session_on_deactivation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.save_session_if_changed(cx);
+            }
+        })
+        .detach();
+    }
+
+    fn save_session_if_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(workspace_id) = self.session.workspace_id else {
+            return;
+        };
+        if self.has_session_changes(workspace_id, cx) {
+            // The workspace answers this event by calling `serialize`.
+            cx.emit(());
+        }
+    }
+
     /// Stores the notebook soon if anything changed.
     ///
     /// Cells change in many places, most of them upstream code, so instead of a call in
@@ -140,13 +167,7 @@ impl NotebookEditor {
             cx.background_executor().timer(SAVE_INTERVAL).await;
             this.update(cx, |this, cx| {
                 this.session.scheduled = None;
-                let Some(workspace_id) = this.session.workspace_id else {
-                    return;
-                };
-                if this.has_session_changes(workspace_id, cx) {
-                    // The workspace answers this event by calling `serialize`.
-                    cx.emit(());
-                }
+                this.save_session_if_changed(cx);
             })
             .ok();
         }));
@@ -1053,6 +1074,28 @@ mod tests {
                 Some("course")
             );
         });
+    }
+
+    /// Opening the Force Quit window deactivates the app's own.
+    #[gpui::test]
+    async fn test_deactivating_the_window_stores_at_once(cx: &mut TestAppContext) {
+        let app_state = start(&notebook_json(&["one"], true), cx).await;
+        let (workspace, mut window) = open_window(&app_state, cx).await;
+        window.update(|window, _| window.activate_window());
+        let notebook = open_notebook(&workspace, &mut window).await;
+        wait_for_save(&mut window);
+
+        edit_cell(&notebook, 0, "mine", &mut window);
+        window.deactivate_window();
+        // Less than `SAVE_INTERVAL`, so the regular save has not run.
+        window.executor().advance_clock(SAVE_INTERVAL / 4);
+        window.run_until_parked();
+        drop((workspace, notebook));
+        force_quit(&mut window);
+
+        let (workspace, mut window) = open_window(&app_state, cx).await;
+        let notebook = restored_notebook(&workspace, &mut window).unwrap();
+        assert_eq!(sources(&notebook, &window), ["mine"]);
     }
 
     /// Notebooks older than format 4.5 get new cell ids each time they are read.

@@ -304,6 +304,7 @@ impl NotebookEditor {
         };
         editor.watch_buffer(window, cx);
         editor.init_language_server(cx);
+        editor.save_session_on_deactivation(window, cx);
         // SUZURI: end
         editor.launch_default_kernel(window, cx);
         editor.refresh_language(cx);
