@@ -41,6 +41,9 @@ Every change inside one of Suzuri's own files is marked with a `SUZURI:` comment
   by itself, such as a box with its own scrollbar, or a script that handles the scroll,
   such as a map that zooms, keeps it. A box that reaches its end lets the notebook
   scroll on.
+- **Colors.** `page.css` defines JupyterLab's color variables (`--jp-...`) from Suzuri's
+  theme. xarray and other libraries use them, and without them drew light rows under
+  light text in a dark theme. dask's drawings are always black, so a rule recolors them.
 - **Web views are closed** when more than 12 are open, the one longest out of sight
   first. It loads again when scrolled back to, so zoom and slider positions are lost.
 - **Saving an image** from Plotly's toolbar opens a save dialog.

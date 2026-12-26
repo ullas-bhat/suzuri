@@ -11,3 +11,25 @@ body {
   margin: 0;
   position: relative;
 }
+
+/* Outputs made for Jupyter, such as xarray's, take their colors from JupyterLab's
+   theme. Without it they mix colors for a light page with this page's own text. */
+:root {
+  --jp-layout-color0: var(--suzuri-background);
+  --jp-layout-color1: color-mix(in srgb, var(--suzuri-text) 4%, var(--suzuri-background));
+  --jp-layout-color2: color-mix(in srgb, var(--suzuri-text) 10%, var(--suzuri-background));
+  --jp-layout-color3: color-mix(in srgb, var(--suzuri-text) 30%, var(--suzuri-background));
+  --jp-content-font-color0: var(--suzuri-text);
+  --jp-content-font-color1: var(--suzuri-text);
+  --jp-content-font-color2: color-mix(in srgb, var(--suzuri-text) 75%, var(--suzuri-background));
+  --jp-content-font-color3: color-mix(in srgb, var(--suzuri-text) 60%, var(--suzuri-background));
+  --jp-border-color0: color-mix(in srgb, var(--suzuri-text) 40%, var(--suzuri-background));
+  --jp-border-color1: color-mix(in srgb, var(--suzuri-text) 30%, var(--suzuri-background));
+  --jp-border-color2: color-mix(in srgb, var(--suzuri-text) 20%, var(--suzuri-background));
+  --jp-border-color3: color-mix(in srgb, var(--suzuri-text) 10%, var(--suzuri-background));
+}
+/* dask draws its arrays in black, whatever the theme. */
+svg[style^="stroke:rgb(0,0,0)"] {
+  stroke: currentColor !important;
+  fill: currentColor;
+}

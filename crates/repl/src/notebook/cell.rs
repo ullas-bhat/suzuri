@@ -1456,21 +1456,29 @@ impl Render for CodeCell {
                                                     "output-scroll",
                                                 ))
                                                 .w_full()
-                                                .when_some(output_max_width, |div, max_width| {
-                                                    div.max_w(max_width).overflow_x_scroll()
+                                                // SUZURI: the width itself is set on each output.
+                                                .when_some(output_max_width, |div, _| {
+                                                    div.overflow_x_scroll()
                                                 })
                                                 .when_some(output_max_height, |div, max_height| {
                                                     div.max_h(max_height).overflow_y_scroll()
                                                 })
-                                                // SUZURI: long outputs scroll.
+                                                // SUZURI: long outputs scroll, and dataframes
+                                                // may be as wide as the cell.
                                                 .children(self.outputs.iter().map(|output| {
-                                                    div().children(
-                                                        self.output_scrolls.render_output(
-                                                            &output.view,
-                                                            window,
-                                                            cx,
-                                                        ),
-                                                    )
+                                                    let max_width = output_max_width
+                                                        .filter(|_| !output.view.is_dataframe(cx));
+                                                    div()
+                                                        .when_some(max_width, |this, width| {
+                                                            this.max_w(width)
+                                                        })
+                                                        .children(
+                                                            self.output_scrolls.render_output(
+                                                                &output.view,
+                                                                window,
+                                                                cx,
+                                                            ),
+                                                        )
                                                 })),
                                         ),
                                 ),
@@ -1781,7 +1789,7 @@ mod tests {
         }
     }
 
-    // SUZURI: see `MarkdownStyle::table_max_column_width`.
+    // SUZURI: see `scrolling_table` in the `markdown` crate.
     #[gpui::test]
     async fn suzuri_wide_dataframes_scroll_sideways_in_a_cell(cx: &mut TestAppContext) {
         use gpui::{ScrollDelta, ScrollEvent, point, size};
@@ -1834,6 +1842,55 @@ mod tests {
             // The notebook moves, and the table with it.
             assert_eq!(scroll(0., -20., window), point(px(-70.), px(-20.)));
         }
+    }
+
+    // SUZURI: see `scrolling_table` in the `markdown` crate.
+    #[gpui::test]
+    async fn suzuri_dataframes_fill_the_cell_and_scroll_when_long(cx: &mut TestAppContext) {
+        use gpui::{ScrollDelta, ScrollEvent, point, size};
+
+        init_test(cx);
+        let row = |tag: &str| {
+            let cells = format!("<{tag}>a_long_column_name</{tag}>").repeat(30);
+            format!("<tr>{cells}</tr>")
+        };
+        let mut data = Media::default();
+        data.content.push(MediaType::Html(format!(
+            "<table><thead>{}</thead><tbody>{}</tbody></table><p>60 rows × 30 columns</p>",
+            row("th"),
+            row("td").repeat(60),
+        )));
+        let cell = code_cell(vec![nbformat::v4::Output::DisplayData(
+            nbformat::v4::DisplayData {
+                data,
+                metadata: serde_json::Map::new(),
+            },
+        )]);
+        let window = open_cell_in_list(&cell, size(px(2400.), px(1600.)), cx);
+        let list_state = window
+            .read_with(cx, |view, _| view.list_state.clone())
+            .unwrap();
+        let window = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        let viewport = window.debug_bounds("markdown_table_viewport").unwrap();
+        assert!(viewport.right() > px(2300.), "{viewport:?}");
+        assert!(viewport.size.height < px(1000.), "{viewport:?}");
+        assert!(window.debug_bounds("output_scroll").is_none());
+
+        let top = window.debug_bounds("markdown_table").unwrap().top();
+        let scroll = |y: f32, window: &mut gpui::VisualTestContext| {
+            window.simulate_event(ScrollEvent {
+                position: viewport.origin + point(px(30.), px(30.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(y))),
+                ..Default::default()
+            });
+            window.run_until_parked();
+            let table = window.debug_bounds("markdown_table").unwrap().top() - top;
+            (table, list_state.scroll_px_offset_for_scrollbar().y)
+        };
+        assert_eq!(scroll(-50., window), (px(-50.), px(0.)));
+        // The notebook moves once the table is at its end.
+        assert_eq!(scroll(-5000., window).1, px(0.));
+        assert_eq!(scroll(-20., window).1, px(-20.));
     }
 
     /// An `execute_result` used to be rewritten as `display_data`, losing its

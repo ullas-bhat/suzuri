@@ -220,6 +220,11 @@ impl Output {
         )
     }
 
+    // SUZURI: see `MarkdownView::is_dataframe`.
+    pub fn is_dataframe(&self, cx: &App) -> bool {
+        matches!(self, Self::Markdown { content, .. } if content.read(cx).is_dataframe(cx))
+    }
+
     pub fn content(&self, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
         match self {
             Self::Plain { content, .. } => Some(content.clone().into_any_element()),

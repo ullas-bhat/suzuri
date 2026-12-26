@@ -37,6 +37,13 @@ fn clean_markdown_tables(markdown: &str) -> String {
         if trimmed.starts_with('|') {
             let normalized = normalize_table_row(trimmed);
 
+            // SUZURI: the converter puts a separator after the last header row, and one was
+            // added below after the first. A table can only have one, so the other showed as
+            // a row of dashes in polars' tables, and in pandas' with a named index.
+            if in_table && has_separator && is_separator_row(trimmed) {
+                continue;
+            }
+
             if !in_table {
                 // Starting a new table
                 in_table = true;
@@ -81,6 +88,13 @@ fn clean_markdown_tables(markdown: &str) -> String {
     }
 
     result.join("\n")
+}
+
+// SUZURI: see `clean_markdown_tables`.
+fn is_separator_row(row: &str) -> bool {
+    row.trim_matches('|')
+        .split('|')
+        .all(|cell| cell.trim() == "---")
 }
 
 /// Normalize a table row by trimming cells and ensuring consistent spacing.
@@ -134,6 +148,23 @@ mod tests {
                     line
                 );
             }
+        }
+    }
+
+    // SUZURI: see `clean_markdown_tables`.
+    #[test]
+    fn suzuri_dataframes_with_two_header_rows_have_one_separator() {
+        let polars = "<small>shape: (1, 2)</small><table><thead>\
+            <tr><th>name</th><th>value</th></tr><tr><td>str</td><td>f64</td></tr></thead>\
+            <tbody><tr><td>a</td><td>1.5</td></tr></tbody></table>";
+        let pandas = "<table><thead><tr><th></th><th>value</th></tr>\
+            <tr><th>name</th><th></th></tr></thead>\
+            <tbody><tr><th>a</th><td>1.5</td></tr></tbody></table>";
+        for html in [polars, pandas] {
+            let markdown = html_to_markdown(html).unwrap();
+            let rows: Vec<_> = markdown.lines().filter(|it| it.starts_with('|')).collect();
+            assert_eq!(rows.len(), 4, "{markdown}");
+            assert_eq!(rows[1], "| --- | --- |", "{markdown}");
         }
     }
 

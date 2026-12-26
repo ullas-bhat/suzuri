@@ -50,7 +50,7 @@ impl OutputScroll {
         }
         self.previous_offset.set(offset);
 
-        div()
+        let scroller = div()
             .id(id)
             .debug_selector(|| "output_scroll".into())
             .w_full()
@@ -71,7 +71,12 @@ impl OutputScroll {
                     }
                 }
             })
-            .child(content)
+            .child(content);
+        // The scrollbar would move away with the output if it were in the part that scrolls.
+        div()
+            .relative()
+            .w_full()
+            .child(scroller)
             .vertical_scrollbar_for(&self.handle, window, cx)
             .into_any_element()
     }
@@ -103,6 +108,9 @@ impl OutputScrolls {
                 return output.content(window, cx);
             }
             Output::Table { content, .. } => content.entity_id(),
+            Output::Markdown { .. } if output.is_dataframe(cx) => {
+                return output.content(window, cx);
+            }
             Output::Markdown { content, .. } => content.entity_id(),
             Output::Json { content, .. } => content.entity_id(),
             // Pictures are best seen whole, and a web page scrolls its own parts.

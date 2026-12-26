@@ -17,6 +17,9 @@ GPUI scrolls an element and the ones around it at the same time. The box stops a
 that moved it from going on to the notebook. At either end the scroll moves nothing in
 the box, so it goes on and the notebook moves.
 
+The scrollbar is on a frame around the box, because inside it the bar would move away
+with the output.
+
 ## What changed
 
 | File | Change |
@@ -36,7 +39,8 @@ Every change inside one of Suzuri's own files is marked with a `SUZURI:` comment
 - Text starts at its end, as before, where a traceback says what went wrong. While a cell
   prints, the box follows the new lines unless you have scrolled up.
 - An error's name stays in view above its traceback.
-- Dataframes, JSON and Markdown outputs start at the top. Images and interactive outputs
+- Dataframes, JSON and Markdown outputs start at the top. A dataframe scrolls in a box of
+  its own, described in `notebook-wide-tables.md`. Images and interactive outputs
   are not limited.
 - `repl.output_max_height_lines`, off by default, is Zed's own limit on all the outputs of
   a cell together. It still works, around these boxes.

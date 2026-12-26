@@ -1,8 +1,9 @@
 use gpui::{App, AppContext, ClipboardItem, Context, Entity, Window, div, prelude::*};
 use language::Buffer;
-use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
+use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownStyle, TableViewport};
+use settings::Settings as _;
 
-use crate::outputs::OutputContent;
+use crate::{outputs::OutputContent, repl_settings::ReplSettings};
 
 pub struct MarkdownView {
     markdown: Entity<Markdown>,
@@ -13,6 +14,16 @@ impl MarkdownView {
         let markdown = cx.new(|cx| Markdown::new(text.clone().into(), None, None, cx));
 
         Self { markdown }
+    }
+
+    // SUZURI: such an output has the whole width of the cell, and scrolls by itself.
+    /// Whether this is a table, with at most a line above and below it for its size.
+    pub fn is_dataframe(&self, cx: &App) -> bool {
+        let source = self.markdown.read(cx).source();
+        let is_row = |line: &&str| line.starts_with('|');
+        let other_lines = source.lines().filter(|line| !is_row(line));
+        source.lines().any(|line| is_row(&line))
+            && other_lines.filter(|line| !line.trim().is_empty()).count() <= 2
     }
 }
 
@@ -53,9 +64,13 @@ impl Render for MarkdownView {
 
 fn markdown_style(window: &Window, cx: &App) -> MarkdownStyle {
     let mut style = MarkdownStyle::themed(MarkdownFont::Editor, window, cx);
-    // SUZURI: a dataframe's columns keep their width, and the table scrolls sideways.
-    // This is about 60 characters, more than pandas puts in a cell. Longer text wraps.
+    // SUZURI: a dataframe keeps the width of its columns, and scrolls in a box as tall as
+    // the one long text gets. The columns are at most about 60 characters wide, more than
+    // pandas puts in a cell.
     let font_size = style.base_text_style.font_size.to_pixels(window.rem_size());
-    style.table_max_column_width = Some(font_size * 36.);
+    style.table_viewport = Some(TableViewport {
+        max_column_width: font_size * 36.,
+        max_height: window.line_height() * ReplSettings::get_global(cx).max_lines as f32,
+    });
     style
 }

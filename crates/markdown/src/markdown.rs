@@ -3,6 +3,8 @@ mod mermaid;
 pub mod parser;
 mod path_range;
 mod selection;
+// SUZURI: see the file.
+mod scrolling_table;
 
 use base64::Engine as _;
 use gpui::EdgesRefinement;
@@ -15,6 +17,7 @@ use mermaid::{
     MermaidState, ParsedMarkdownMermaidDiagram, extract_mermaid_diagrams, render_mermaid_diagram,
 };
 pub use path_range::{LineCol, PathWithRange};
+pub use scrolling_table::TableViewport; // SUZURI
 use settings::Settings as _;
 use smallvec::SmallVec;
 use theme_settings::ThemeSettings;
@@ -138,9 +141,7 @@ pub struct MarkdownStyle {
     pub links_as_text: bool,
     pub table_columns_min_size: bool,
     // SUZURI: used for the tables in notebook outputs, such as wide dataframes.
-    /// Gives columns the width of their content, up to this one, rather than shrinking
-    /// them to fit. A table that is too wide then scrolls sideways.
-    pub table_max_column_width: Option<Pixels>,
+    pub table_viewport: Option<TableViewport>,
     pub soft_break_as_hard_break: bool,
     pub rounded_images: bool,
     /// Theme used for palette lookups during rendering. Falls back to the
@@ -180,7 +181,7 @@ impl Default for MarkdownStyle {
             links_as_text: false,
             table_columns_min_size: false,
             // SUZURI: see the field.
-            table_max_column_width: None,
+            table_viewport: None,
             soft_break_as_hard_break: false,
             rounded_images: true,
             theme: None,
@@ -539,6 +540,8 @@ pub struct Markdown {
     copied_code_blocks: HashSet<ElementId>,
     wrapped_code_blocks: HashSet<usize>,
     code_block_scroll_handles: BTreeMap<usize, ScrollHandle>,
+    // SUZURI: see `MarkdownStyle::table_viewport`.
+    table_scroll_handles: BTreeMap<usize, ScrollHandle>,
     context_menu_link: Option<SharedString>,
     context_menu_selected_text: Option<SharedString>,
     context_menu_selected_markdown: Option<SharedString>,
@@ -755,6 +758,7 @@ impl Markdown {
             copied_code_blocks: HashSet::default(),
             wrapped_code_blocks: HashSet::default(),
             code_block_scroll_handles: BTreeMap::default(),
+            table_scroll_handles: BTreeMap::default(), // SUZURI
             context_menu_link: None,
             context_menu_selected_text: None,
             context_menu_selected_markdown: None,
@@ -3295,42 +3299,33 @@ impl Element for MarkdownElement {
                             builder.table.start(alignments.clone());
 
                             let column_count = alignments.len();
-                            // SUZURI: begin. See `table_max_column_width`. Only what is
-                            // around the grid scrolls, so the grid never has to shrink.
-                            if self.style.table_max_column_width.is_some() {
-                                builder.push_div(
-                                    div()
-                                        .id(("table", range.start))
-                                        .debug_selector(|| "markdown_table_viewport".into())
-                                        .flex()
-                                        .w_full()
-                                        // Keeps the scrollbar off the last row.
-                                        .pb_3()
-                                        // Vertical scrolling is left to what the table is in.
-                                        .restrict_scroll_to_axis()
-                                        .custom_scrollbars(
-                                            Scrollbars::new(ScrollAxes::Horizontal)
-                                                .id(("markdown-table-scrollbar", range.start))
-                                                .theme(theme.clone())
-                                                .notify_content(),
-                                            window,
-                                            cx,
-                                        ),
-                                    range,
-                                    markdown_end,
+                            // SUZURI: begin. The frame doesn't scroll and the grid doesn't
+                            // shrink; what is between them does the scrolling.
+                            if let Some(viewport) = self.style.table_viewport {
+                                let id = range.start;
+                                let scroll_handle = self.markdown.update(cx, |markdown, _| {
+                                    markdown.table_scroll_handles.entry(id).or_default().clone()
+                                });
+                                let frame = scrolling_table::frame(
+                                    id,
+                                    &scroll_handle,
+                                    theme.clone(),
+                                    window,
+                                    cx,
                                 );
-                                builder.push_div(
-                                    div()
-                                        .debug_selector(|| "markdown_table".into())
-                                        .flex_none()
-                                        .grid()
-                                        .grid_cols_max_content(column_count as u16)
-                                        .border(px(1.5))
-                                        .border_color(colors.border)
-                                        .rounded_sm(),
-                                    range,
-                                    markdown_end,
-                                );
+                                let scroller =
+                                    scrolling_table::scroller(id, &scroll_handle, viewport);
+                                let grid = div()
+                                    .debug_selector(|| "markdown_table".into())
+                                    .flex_none()
+                                    .grid()
+                                    .grid_cols_max_content(column_count as u16)
+                                    .border(px(1.5))
+                                    .border_color(colors.border)
+                                    .rounded_sm();
+                                builder.push_div(frame, range, markdown_end);
+                                builder.push_div(scroller, range, markdown_end);
+                                builder.push_div(grid, range, markdown_end);
                                 continue;
                             }
                             // SUZURI: end
@@ -3401,8 +3396,8 @@ impl Element for MarkdownElement {
                                 .px(self.style.table_cell_padding.x)
                                 .py(self.style.table_cell_padding.y)
                                 // SUZURI: see the field.
-                                .when_some(self.style.table_max_column_width, |this, width| {
-                                    this.max_w(width)
+                                .when_some(self.style.table_viewport, |this, viewport| {
+                                    this.max_w(viewport.max_column_width)
                                 })
                                 .when(is_header, |this| this.bg(colors.title_bar_background))
                                 .when(!is_header && row_index % 2 == 1, |this| {
@@ -3554,6 +3549,10 @@ impl Element for MarkdownElement {
                     MarkdownTagEnd::Table => {
                         builder.pop_div();
                         builder.pop_div();
+                        // SUZURI: the frame.
+                        if self.style.table_viewport.is_some() {
+                            builder.pop_div();
+                        }
                         builder.table.end();
                     }
                     MarkdownTagEnd::TableHead => {
@@ -6981,7 +6980,7 @@ mod tests {
         }
     }
 
-    // SUZURI: see `MarkdownStyle::table_max_column_width`.
+    // SUZURI: see `scrolling_table`.
     #[gpui::test]
     fn suzuri_wide_table_keeps_its_columns_and_scrolls_sideways(cx: &mut TestAppContext) {
         ensure_theme_initialized(cx);
@@ -6993,7 +6992,10 @@ mod tests {
         impl Render for TableView {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 let style = MarkdownStyle {
-                    table_max_column_width: Some(px(200.)),
+                    table_viewport: Some(TableViewport {
+                        max_column_width: px(200.),
+                        max_height: px(150.),
+                    }),
                     ..Default::default()
                 };
                 div()
@@ -7055,6 +7057,24 @@ mod tests {
             px(200.) - table.size.width,
             "the last column can be reached"
         );
+        scroll(5000., 0.);
+
+        // The scrollbar stays at the bottom of the box, so it can be dragged again from
+        // where the last drag left it.
+        let mut drag = |from: f32, to: f32| {
+            let at = |x: f32| point(viewport.left() + px(x), viewport.bottom() - px(6.));
+            let modifiers = gpui::Modifiers::default();
+            narrow.simulate_mouse_move(at(from), None, modifiers);
+            narrow.simulate_mouse_down(at(from), MouseButton::Left, modifiers);
+            narrow.simulate_mouse_move(at(to), MouseButton::Left, modifiers);
+            narrow.simulate_mouse_up(at(to), MouseButton::Left, modifiers);
+            narrow.run_until_parked();
+            left(&mut narrow)
+        };
+        let first = drag(10., 40.);
+        assert!(first < px(-30.), "{first:?}");
+        let second = drag(40., 70.);
+        assert!(second < first - px(30.), "{second:?}");
     }
 
     #[gpui::test]
