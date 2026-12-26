@@ -470,8 +470,6 @@ mod tests {
                     "{keys}"
                 );
             }
-            // Suzuri's older `d d` binding also reaches the kernel picker, so only command
-            // mode is checked for it.
             let delete = Some("notebook::DeleteCell");
             assert_eq!(default_actions("d d", COMMAND_MODE, cx), [delete; 3]);
             for contexts in [COMMAND_MODE, EDITING_A_CELL] {
@@ -503,6 +501,66 @@ mod tests {
                     default_actions(keys, EDITING_A_CELL, cx),
                     [Some(in_cell); 3]
                 );
+            }
+        });
+    }
+
+    /// The kernel picker is drawn inside the notebook, and its query is an editor just
+    /// as a cell is, so a notebook binding has to exclude the picker to stay out of it.
+    /// When enter did not, it added a line to the query instead of choosing the kernel.
+    #[gpui::test]
+    fn test_kernel_picker_keeps_its_keys(cx: &mut TestAppContext) {
+        const KERNEL_PICKER_WHILE_EDITING: &[&str] = &[
+            "Workspace",
+            "NotebookEditor notebook_mode=edit",
+            "Picker",
+            "Editor",
+        ];
+        cx.update(|cx| {
+            for contexts in [KERNEL_PICKER, KERNEL_PICKER_WHILE_EDITING] {
+                for (keys, action) in [
+                    ("enter", "menu::Confirm"),
+                    ("escape", "menu::Cancel"),
+                    ("up", "menu::SelectPrevious"),
+                    ("down", "menu::SelectNext"),
+                ] {
+                    assert_eq!(
+                        default_actions(keys, contexts, cx),
+                        [Some(action); 3],
+                        "{keys}"
+                    );
+                }
+                for keys in [
+                    "shift-enter",
+                    "ctrl-enter",
+                    "cmd-enter",
+                    "ctrl-shift-enter",
+                    "cmd-shift-enter",
+                    "alt-enter",
+                    "alt-up",
+                    "alt-down",
+                    "d d",
+                ] {
+                    for action in default_actions(keys, contexts, cx).into_iter().flatten() {
+                        assert!(!action.starts_with("notebook::"), "{keys} runs {action}");
+                    }
+                }
+            }
+
+            // Vim's command-mode letters must not be taken from the query either.
+            let vim = KeymapFile::load_asset_allow_partial_failure("keymaps/vim.json", cx).unwrap();
+            let vim = Keymap::new(vim);
+            let vim_binds = |key: &'static str, contexts: &[&str]| {
+                let input = [Keystroke::parse(key).unwrap()];
+                let contexts = contexts
+                    .iter()
+                    .map(|context| KeyContext::parse(context).unwrap())
+                    .collect::<Vec<_>>();
+                !vim.bindings_for_input(&input, &contexts).0.is_empty()
+            };
+            for key in ["j", "k", "i", "a"] {
+                assert!(vim_binds(key, COMMAND_MODE), "{key}");
+                assert!(!vim_binds(key, KERNEL_PICKER), "{key}");
             }
         });
     }
