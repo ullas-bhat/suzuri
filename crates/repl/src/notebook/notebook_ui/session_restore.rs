@@ -840,16 +840,18 @@ mod tests {
         app_state: &Arc<AppState>,
         cx: &mut TestAppContext,
     ) -> (Entity<Workspace>, VisualTestContext) {
-        cx.update(|cx| {
-            open_paths(
-                &[PathBuf::from(FOLDER)],
-                app_state.clone(),
-                OpenOptions::default(),
-                cx,
-            )
-        })
-        .await
-        .unwrap();
+        open_window_with(&[FOLDER], app_state, cx).await
+    }
+
+    async fn open_window_with(
+        paths: &[&str],
+        app_state: &Arc<AppState>,
+        cx: &mut TestAppContext,
+    ) -> (Entity<Workspace>, VisualTestContext) {
+        let paths = paths.iter().map(PathBuf::from).collect::<Vec<_>>();
+        cx.update(|cx| open_paths(&paths, app_state.clone(), OpenOptions::default(), cx))
+            .await
+            .unwrap();
         cx.run_until_parked();
         let window = cx.update(|cx| cx.windows()[0].downcast::<MultiWorkspace>().unwrap());
         let workspace = window
@@ -1096,6 +1098,39 @@ mod tests {
         let (workspace, mut window) = open_window(&app_state, cx).await;
         let notebook = restored_notebook(&workspace, &mut window).unwrap();
         assert_eq!(sources(&notebook, &window), ["mine"]);
+    }
+
+    /// `suzuri folder folder/test.ipynb`, run again after a normal quit.
+    #[gpui::test]
+    async fn test_starting_with_the_folder_and_the_notebook(cx: &mut TestAppContext) {
+        let app_state = start(&notebook_json(&["one"], true), cx).await;
+        let paths = [FOLDER, NOTEBOOK];
+        let (workspace, mut window) = open_window_with(&paths, &app_state, cx).await;
+        let notebook = restored_notebook(&workspace, &mut window).unwrap();
+        edit_cell(&notebook, 0, "mine", &mut window);
+        let may_quit = workspace
+            .update_in(&mut window, |workspace, window, cx| {
+                workspace.prepare_to_close(workspace::CloseIntent::Quit, window, cx)
+            })
+            .await
+            .unwrap();
+        assert!(may_quit && !window.has_pending_prompt());
+        workspace
+            .update_in(&mut window, |workspace, window, cx| {
+                workspace.flush_serialization(window, cx)
+            })
+            .await;
+        drop((workspace, notebook));
+        force_quit(&mut window);
+
+        let (workspace, mut window) = open_window_with(&paths, &app_state, cx).await;
+        let notebooks = workspace.read_with(&window, |workspace, cx| {
+            workspace.items_of_type::<NotebookEditor>(cx).count()
+        });
+        assert_eq!(notebooks, 1, "the notebook is not opened twice");
+        let notebook = restored_notebook(&workspace, &mut window).unwrap();
+        assert_eq!(sources(&notebook, &window), ["mine"]);
+        assert_eq!(state(&notebook, &window), (true, false));
     }
 
     /// Notebooks older than format 4.5 get new cell ids each time they are read.

@@ -29,6 +29,7 @@ so there is nothing to keep out of Git.
 | `crates/repl/src/notebook/notebook_ui/sections.rs` | `closed_cells` and `close_cells`, to store and restore collapsed sections and hidden cells. |
 | `crates/repl/src/notebook/cell.rs` | `outputs_revision`, and a way to get a cell without copying its outputs. |
 | `crates/repl/src/kernels/native_kernel.rs` | Sets `JPY_PARENT_PID`, so that Python exits when Suzuri is force quit. It used to keep running. |
+| `crates/workspace/src/workspace.rs` | One marked block in `new_local`: opening a folder together with a file in it (`suzuri folder folder/file`) now finds the folder's saved session. Before, it replaced that session and deleted its unsaved edits, for ordinary files too. |
 | `crates/repl/Cargo.toml` | Depends on `db` and `suzuri_recovery`. |
 
 ## Details that are easy to break
