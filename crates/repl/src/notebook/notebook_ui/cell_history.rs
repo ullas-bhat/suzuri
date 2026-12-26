@@ -9,8 +9,14 @@
 //! right after one, before the selected cell's text has changed, so that moving the
 //! cell being edited with alt-up can be undone at once. Otherwise the cell's editor
 //! undoes its text, as it always has.
+//!
+//! A rename, a quick fix or formatting can change the text of several cells at once. Each
+//! cell's editor would undo only its own part, so those changes are recorded here too, and
+//! one undo takes back all parts.
 
 use super::*;
+use gpui::WeakEntity;
+use language::{Buffer, TransactionId};
 
 /// How many changes can be undone. Saved states keep deleted cells alive.
 const MAX_HISTORY: usize = 100;
@@ -25,6 +31,17 @@ pub(super) struct CellHistory {
     /// The cell selected right after the last change, undo or redo, with its text
     /// version then, so that edit mode can tell whether the text changed since.
     last_change: Option<(CellId, clock::Global)>,
+    /// The latest is last.
+    text_changes: Vec<TextChange>,
+}
+
+/// A change to the text of several cells, as the transaction it made in each.
+struct TextChange {
+    transactions: Vec<(WeakEntity<Buffer>, TransactionId)>,
+    /// How many entries `undo_stack` had. In command mode one undo takes back either kind of
+    /// change, and this tells which of them came last.
+    undo_depth: usize,
+    is_undone: bool,
 }
 
 struct CellsState {
@@ -61,8 +78,12 @@ impl NotebookEditor {
         }
         let history = &mut self.cell_history;
         history.undo_stack.push(before);
+        history.text_changes.retain(|change| !change.is_undone);
         if history.undo_stack.len() > MAX_HISTORY {
             history.undo_stack.remove(0);
+            for change in &mut history.text_changes {
+                change.undo_depth = change.undo_depth.saturating_sub(1);
+            }
         }
         history.redo_stack.clear();
         self.cell_history.last_change = self.selected_cell_version(cx);
@@ -81,9 +102,114 @@ impl NotebookEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.apply_cell_history(direction, window, cx) {
+        if self.apply_text_history(direction, window, cx)
+            || self.apply_cell_history(direction, window, cx)
+        {
             cx.stop_propagation();
         }
+    }
+
+    /// Remembers a change to the text of one or more cells.
+    pub(super) fn record_text_change(
+        &mut self,
+        transactions: Vec<(WeakEntity<Buffer>, TransactionId)>,
+    ) {
+        if transactions.is_empty() {
+            return;
+        }
+        let history = &mut self.cell_history;
+        history.text_changes.retain(|change| !change.is_undone);
+        history.text_changes.push(TextChange {
+            transactions,
+            undo_depth: history.undo_stack.len(),
+            is_undone: false,
+        });
+        if history.text_changes.len() > MAX_HISTORY {
+            history.text_changes.remove(0);
+        }
+    }
+
+    /// Undoes or redoes a change to the text of several cells, if one applies now.
+    /// Returns whether it did.
+    pub(super) fn apply_text_history(
+        &mut self,
+        direction: HistoryDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.commit_cells_change(cx);
+        let is_undo = direction == HistoryDirection::Undo;
+        let index = match self.notebook_mode {
+            NotebookMode::Command => {
+                if !self.focus_handle.is_focused(window) {
+                    return false;
+                }
+                let undo_depth = self.cell_history.undo_stack.len();
+                let is_next = |change: &TextChange| {
+                    change.is_undone != is_undo
+                        && change.undo_depth == undo_depth
+                        // The cell's own editor may have undone it already.
+                        && change
+                            .transactions
+                            .iter()
+                            .any(|(buffer, id)| can_apply(buffer, *id, direction, cx))
+                };
+                let changes = &self.cell_history.text_changes;
+                match direction {
+                    HistoryDirection::Undo => changes.iter().rposition(is_next),
+                    HistoryDirection::Redo => changes.iter().position(is_next),
+                }
+            }
+            NotebookMode::Edit => {
+                let Some(editor) = self
+                    .selected_cell_editor(cx)
+                    .filter(|editor| editor.focus_handle(cx).is_focused(window))
+                else {
+                    return false;
+                };
+                let buffer = editor.read(cx).buffer().read(cx).as_singleton();
+                let next = buffer.as_ref().and_then(|buffer| {
+                    let buffer = buffer.read(cx);
+                    let entry = match direction {
+                        HistoryDirection::Undo => buffer.peek_undo_stack(),
+                        HistoryDirection::Redo => buffer.peek_redo_stack(),
+                    };
+                    Some(entry?.transaction_id())
+                });
+                self.cell_history.text_changes.iter().position(|change| {
+                    // The editor undoes a change to its own cell better: it also restores
+                    // the selection.
+                    change.transactions.len() > 1
+                        && change.is_undone != is_undo
+                        && change
+                            .transactions
+                            .iter()
+                            .any(|(changed, id)| changed.upgrade() == buffer && Some(*id) == next)
+                })
+            }
+        };
+        let Some(change) = index.and_then(|index| self.cell_history.text_changes.get_mut(index))
+        else {
+            return false;
+        };
+        change.is_undone = is_undo;
+        for (buffer, id) in change.transactions.clone() {
+            // Text typed in a cell since then stays when the change is undone. It also ends
+            // that cell's chance of a redo.
+            if can_apply(&buffer, id, direction, cx) {
+                buffer
+                    .update(cx, |buffer, cx| match direction {
+                        HistoryDirection::Undo => {
+                            buffer.undo_transaction(id, cx);
+                        }
+                        HistoryDirection::Redo => {
+                            buffer.redo(cx);
+                        }
+                    })
+                    .log_err();
+            }
+        }
+        true
     }
 
     /// Undoes or redoes a change to the cells, if one applies now. Returns whether
@@ -195,6 +321,24 @@ impl NotebookEditor {
         let buffer = editor.read(cx).buffer().read(cx).as_singleton()?;
         Some((id.clone(), buffer.read(cx).version()))
     }
+}
+
+fn can_apply(
+    buffer: &WeakEntity<Buffer>,
+    id: TransactionId,
+    direction: HistoryDirection,
+    cx: &App,
+) -> bool {
+    buffer.upgrade().is_some_and(|buffer| {
+        let buffer = buffer.read(cx);
+        let is_next_redo = buffer
+            .peek_redo_stack()
+            .is_some_and(|entry| entry.transaction_id() == id);
+        match direction {
+            HistoryDirection::Undo => !is_next_redo && buffer.get_transaction(id).is_some(),
+            HistoryDirection::Redo => is_next_redo,
+        }
+    })
 }
 
 #[cfg(test)]

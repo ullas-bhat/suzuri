@@ -1,5 +1,5 @@
-//! Python language support for code cells: completions, hovers, definitions, inlay hints,
-//! underlined problems and renaming.
+//! Python language support for code cells: completions, hovers, definitions, references,
+//! inlay hints, underlined problems, quick fixes, renaming and formatting.
 //!
 //! Each cell is an editor of its own whose buffer has no file, so no language server
 //! is ever told about it, and one that was told would see each cell as a separate
@@ -11,30 +11,39 @@
 //! position in one is a row offset away from the same position in the other. The cells'
 //! editors get providers that translate each request and its response that way.
 
+mod cell_formatting;
+mod cell_references;
+
 use super::*;
+use cell_formatting::CellTidying;
 use std::{borrow::Cow, cell::RefCell, ops::Range, time::Duration};
 
 use collections::HashSet;
+use editor::actions::{FindAllReferences, GoToDefinition, ToggleCodeActions};
+use editor::display_map::{DisplayPoint, ToDisplayPoint as _};
 use editor::{
-    Addon, CompletionContext, CompletionProvider, Editor, GotoDefinitionKind, RenameTarget,
-    SelectionEffects, SemanticsProvider, scroll::Autoscroll,
+    Addon, CodeActionProvider, CompletionContext, CompletionProvider, Editor, EditorSettings,
+    GotoDefinitionKind, RenameTarget, SelectionEffects, SemanticsProvider, scroll::Autoscroll,
 };
 use futures::future::try_join_all;
 use gpui::{Subscription, WeakEntity, Window};
 use language::{
     Bias, Buffer, BufferEvent, BufferId, BufferRow, Capability, Diagnostic, DiagnosticEntry,
     DiagnosticSet, DiagnosticSourceKind, DiskState, LanguageServerId, Point as TextPoint,
-    ToOffset as _, ToPoint as _, Transaction, range_from_lsp, text_diff,
+    ToOffset as _, ToPoint as _, Transaction, TransactionId, range_from_lsp, text_diff,
 };
+use lsp::CodeActionKind;
 use project::{
-    Completion, CompletionResponse, CompletionSource, DocumentHighlight, Hover, InlayHint,
-    InvalidationStrategy, Location, LocationLink, ProjectTransaction,
+    CodeAction, Completion, CompletionResponse, CompletionSource, DocumentHighlight, Hover,
+    InlayHint, InvalidationStrategy, Location, LocationLink, LspAction, ProjectTransaction,
     lsp_store::{
         BufferSemanticTokens, CacheInlayHints, DocumentDiagnosticsUpdate, LspStore, LspStoreEvent,
         OpenLspBufferHandle,
     },
     project_settings::ProjectSettings,
 };
+
+use ui::ContextMenu;
 
 type TextAnchor = language::Anchor;
 
@@ -77,6 +86,8 @@ pub(super) struct CellsDocument {
     /// The servers whose problems the cells show.
     problem_sources: HashSet<LanguageServerId>,
     refresh_task: Task<()>,
+    /// The other hidden buffer, while cells are being formatted. See `cell_formatting`.
+    formatted_cell: WeakEntity<Buffer>,
 }
 
 struct DocumentCell {
@@ -91,12 +102,24 @@ struct DocumentCell {
     text_version: Option<clock::Global>,
     is_python: bool,
     _subscription: Subscription,
+    /// Unset until its editor is told either way.
+    shows_quick_fix_marker: Option<bool>,
 }
 
 struct OpenDocument {
     buffer: Entity<Buffer>,
+    /// The version of `buffer` that holds what the cells hold. What changed since then was
+    /// changed by a language server, and is not in the cells yet.
+    version_in_cells: clock::Global,
     _language_servers: OpenLspBufferHandle,
     _subscriptions: [Subscription; 3],
+}
+
+/// The made-up files that the language servers know the cells by.
+#[derive(Clone, Copy)]
+enum HiddenBuffer {
+    AllCells,
+    OneCell,
 }
 
 /// A cell's text as the language server should see it: with the lines that only
@@ -194,6 +217,21 @@ fn is_file_only_problem(diagnostic: &Diagnostic, code: &str) -> bool {
     is_top_level_await || is_ipython_name
 }
 
+/// Whether a problem is only there because the cells are joined: it covers code of two
+/// cells, or it is ruff asking for a blank line after imports that end their cell.
+fn is_problem_between_cells(
+    diagnostic: &Diagnostic,
+    range: &Range<TextPoint>,
+    cell: &DocumentCell,
+) -> bool {
+    let end_row = cell.start_row + cell.row_count;
+    let is_about_import_order = matches!(
+        &diagnostic.code,
+        Some(lsp::NumberOrString::String(rule)) if rule == "I001"
+    );
+    range.end > TextPoint::new(end_row, 0) || is_about_import_order && range.end.row + 1 >= end_row
+}
+
 impl NotebookEditor {
     /// Starts keeping the cells' document in step with the cells. Everything that adds,
     /// removes, moves or replaces cells notifies, so nothing else has to call this.
@@ -217,6 +255,7 @@ impl NotebookEditor {
             environment_task: None,
             problem_sources: HashSet::default(),
             refresh_task: Task::ready(()),
+            formatted_cell: WeakEntity::new_invalid(),
         }));
         cx.observe_self(|this, cx| this.update_cells_document(cx))
             .detach();
@@ -237,8 +276,13 @@ impl NotebookEditor {
             .collect::<Vec<_>>();
         let path = self.notebook_item.read(cx).project_path.clone();
         let kernel_python = self.kernel_python();
+        let edited_cell = match self.notebook_mode {
+            NotebookMode::Edit => self.cell_order.get(self.selected_cell_index).cloned(),
+            NotebookMode::Command => None,
+        };
         document.update(cx, |document, cx| {
             document.set_cells(path, cells, cx);
+            document.show_quick_fix_marker_in(edited_cell, cx);
             document.set_kernel_python(kernel_python, cx);
         });
     }
@@ -384,6 +428,7 @@ impl CellsDocument {
                         text: String::new(),
                         text_version: None,
                         is_python: false,
+                        shows_quick_fix_marker: None,
                     }
                 }
             };
@@ -483,9 +528,28 @@ impl CellsDocument {
         };
         editor.update(cx, |editor, _| {
             editor.set_completion_provider(Some(provider.clone()));
-            editor.set_semantics_provider(Some(provider));
+            editor.set_semantics_provider(Some(provider.clone()));
+            editor.set_code_action_provider(provider);
+            editor.set_custom_context_menu(cell_context_menu);
             editor.register_addon(addon);
         });
+    }
+
+    /// Every editor marks the line of its cursor when there are quick fixes for it, also
+    /// when it is not focused. In a notebook that would be a mark in every cell.
+    fn show_quick_fix_marker_in(&mut self, edited_cell: Option<CellId>, cx: &mut Context<Self>) {
+        let is_enabled = EditorSettings::get_global(cx).inline_code_actions;
+        for cell in &mut self.cells {
+            let is_shown = is_enabled && edited_cell.as_ref() == Some(&cell.id);
+            if cell.shows_quick_fix_marker == Some(is_shown) {
+                continue;
+            }
+            cell.shows_quick_fix_marker = Some(is_shown);
+            cell.editor
+                .update(cx, |editor, cx| editor.set_show_code_actions(is_shown, cx))
+                // The cell was deleted.
+                .ok();
+        }
     }
 
     fn handle_cell_event(
@@ -544,10 +608,13 @@ impl CellsDocument {
             text.push('\n');
         }
 
-        match &self.document {
-            Some(document) => document
-                .buffer
-                .update(cx, |buffer, cx| replace_changed_text(buffer, &text, cx)),
+        match &mut self.document {
+            Some(document) => {
+                document.version_in_cells = document.buffer.update(cx, |buffer, cx| {
+                    replace_changed_text(buffer, &text, cx);
+                    buffer.version()
+                });
+            }
             None => {
                 self.document = self.open_document(&text, python, cx);
                 self.update_environment(cx);
@@ -585,12 +652,15 @@ impl CellsDocument {
         });
     }
 
-    fn open_document(
+    /// Makes a buffer that the project and its language servers take for a file beside the
+    /// notebook, although there is none on disk.
+    fn create_hidden_buffer(
         &self,
+        kind: HiddenBuffer,
         text: &str,
         language: Arc<Language>,
         cx: &mut Context<Self>,
-    ) -> Option<OpenDocument> {
+    ) -> Option<(Entity<Buffer>, ProjectPath)> {
         let project = self.project.upgrade()?;
         let notebook_path = self.notebook_path.as_ref()?;
         let worktree = project
@@ -600,10 +670,20 @@ impl CellsDocument {
         // Two panes can show the same notebook, each with cells of its own, and a
         // language server takes one document per path.
         let unique_id = cx.entity_id().as_u64();
-        let file_name = format!(
-            "{}.{unique_id}.py",
-            notebook_path.path.file_name().unwrap_or("notebook.ipynb"),
-        );
+        let file_name = notebook_path.path.file_name().unwrap_or("notebook.ipynb");
+        // The project finds an open buffer by its path, as it does to follow a definition
+        // into this one, only when the buffer's file has an entry. These ids are not in the
+        // worktree, whose own ids count up from zero.
+        let (file_name, entry_id) = match kind {
+            HiddenBuffer::AllCells => (
+                format!("{file_name}.{unique_id}.py"),
+                usize::MAX - unique_id as usize,
+            ),
+            HiddenBuffer::OneCell => (
+                format!("{file_name}.{unique_id}.cell.py"),
+                usize::MAX / 2 - unique_id as usize,
+            ),
+        };
         let file_name = util::rel_path::RelPath::from_unix_str(&file_name).log_err()?;
         let path: Arc<util::rel_path::RelPath> = match notebook_path.path.parent() {
             Some(parent) => parent.join(file_name).into(),
@@ -614,13 +694,10 @@ impl CellsDocument {
             project.create_local_buffer(text, Some(language), false, cx)
         });
         let file = project::File {
-            worktree: worktree.clone(),
+            worktree: worktree,
             path: path.clone(),
             disk_state: DiskState::New,
-            // The project finds an open buffer by its path, as it does to follow a
-            // definition into this one, only when the buffer's file has an entry.
-            // This id is not in the worktree, whose own ids count up from zero.
-            entry_id: Some(ProjectEntryId::from_usize(usize::MAX - unique_id as usize)),
+            entry_id: Some(ProjectEntryId::from_usize(entry_id)),
             is_local: true,
             is_private: false,
         };
@@ -629,12 +706,22 @@ impl CellsDocument {
             buffer.set_capability(Capability::ReadOnly, cx);
             buffer.file_updated(Arc::new(file), cx);
         });
-
-        let uri = lsp::Uri::from_file_path(worktree.read(cx).absolutize(&path)).ok()?;
         let project_path = ProjectPath {
             worktree_id: notebook_path.worktree_id,
             path,
         };
+        Some((buffer, project_path))
+    }
+
+    fn open_document(
+        &self,
+        text: &str,
+        language: Arc<Language>,
+        cx: &mut Context<Self>,
+    ) -> Option<OpenDocument> {
+        let project = self.project.upgrade()?;
+        let (buffer, project_path) =
+            self.create_hidden_buffer(HiddenBuffer::AllCells, text, language, cx)?;
         let subscriptions = [
             cx.subscribe(&buffer, |this, _, event, cx| {
                 if matches!(event, BufferEvent::DiagnosticsUpdated) {
@@ -643,10 +730,15 @@ impl CellsDocument {
             }),
             cx.subscribe(&project.read(cx).lsp_store(), {
                 move |this, lsp_store, event, cx| match event {
-                    LspStoreEvent::DiagnosticsUpdated { server_id, paths }
-                        if paths.contains(&project_path) =>
-                    {
-                        this.unlist_problems(*server_id, &project_path, &uri, &lsp_store, cx);
+                    LspStoreEvent::DiagnosticsUpdated { server_id, paths } => {
+                        if paths.contains(&project_path) {
+                            this.unlist_problems(*server_id, &project_path, &lsp_store, cx);
+                        }
+                        for path in paths {
+                            if this.is_formatted_cell(path) {
+                                this.clear_problems(*server_id, path, &lsp_store, cx);
+                            }
+                        }
                     }
                     LspStoreEvent::RefreshInlayHints { .. } => {
                         if let Some(document) = &this.document {
@@ -677,6 +769,7 @@ impl CellsDocument {
             project.register_buffer_with_language_servers(&buffer, cx)
         });
         Some(OpenDocument {
+            version_in_cells: buffer.read(cx).version(),
             buffer,
             _language_servers: language_servers,
             _subscriptions: subscriptions,
@@ -689,7 +782,6 @@ impl CellsDocument {
         &self,
         server_id: LanguageServerId,
         path: &ProjectPath,
-        uri: &lsp::Uri,
         lsp_store: &Entity<LspStore>,
         cx: &mut Context<Self>,
     ) {
@@ -710,16 +802,54 @@ impl CellsDocument {
             .collect::<Vec<_>>();
         // There is no way to change only the list, so this clears the document as well and
         // then puts its problems back.
+        self.clear_problems(server_id, path, lsp_store, cx);
+        document.buffer.update(cx, |buffer, cx| {
+            let problems = DiagnosticSet::from_sorted_entries(problems, buffer);
+            buffer.update_diagnostics(server_id, problems, cx);
+        });
+    }
+
+    fn is_formatted_cell(&self, path: &ProjectPath) -> bool {
+        // The buffer itself may be gone by the time a server reports on it.
+        self.notebook_path.as_ref().is_some_and(|notebook_path| {
+            path.worktree_id == notebook_path.worktree_id
+                && path.path.parent() == notebook_path.path.parent()
+                && path.path.file_name().is_some_and(|name| {
+                    notebook_path
+                        .path
+                        .file_name()
+                        .and_then(|notebook_name| name.strip_prefix(notebook_name))
+                        .is_some_and(|rest| rest.ends_with(".cell.py"))
+                })
+        })
+    }
+
+    /// Tells the project that a server found nothing in a hidden buffer.
+    fn clear_problems(
+        &self,
+        server_id: LanguageServerId,
+        path: &ProjectPath,
+        lsp_store: &Entity<LspStore>,
+        cx: &mut Context<Self>,
+    ) {
+        let summary = lsp_store.read(cx).diagnostic_summary_for_path(path, cx);
+        // Clearing reports a change to the list, which ends up here again.
+        if summary.error_count == 0 && summary.warning_count == 0 {
+            return;
+        }
+        let uri = self.project.upgrade().and_then(|project| {
+            let path = project.read(cx).absolute_path(path, cx)?;
+            lsp::Uri::from_file_path(path).ok()
+        });
+        let Some(uri) = uri else {
+            return;
+        };
         lsp_store.update(cx, |lsp_store, cx| {
             lsp_store
                 .merge_lsp_diagnostics(
                     DiagnosticSourceKind::Pushed,
                     vec![DocumentDiagnosticsUpdate {
-                        diagnostics: lsp::PublishDiagnosticsParams::new(
-                            uri.clone(),
-                            Vec::new(),
-                            None,
-                        ),
+                        diagnostics: lsp::PublishDiagnosticsParams::new(uri, Vec::new(), None),
                         result_id: None,
                         registration_id: None,
                         server_id,
@@ -729,10 +859,6 @@ impl CellsDocument {
                     cx,
                 )
                 .log_err();
-        });
-        document.buffer.update(cx, |buffer, cx| {
-            let problems = DiagnosticSet::from_sorted_entries(problems, buffer);
-            buffer.update_diagnostics(server_id, problems, cx);
         });
     }
 
@@ -767,6 +893,7 @@ impl CellsDocument {
                 if !cell.is_python
                     || !self.is_cells_own_line(cell, range.start.row, cx)
                     || is_file_only_problem(entry.diagnostic, &code)
+                    || is_problem_between_cells(entry.diagnostic, &range, cell)
                 {
                     // Also leaves out the rest of the group.
                     break;
@@ -845,34 +972,162 @@ impl CellsDocument {
         Some(hint)
     }
 
-    /// Makes the changes in the cells that a rename made in the document. The two have the
-    /// same line lengths, so what changed in one is at the same place in the other.
-    fn rename_in_cells(&mut self, cx: &mut Context<Self>) {
+    /// Makes the changes in the cells that a language server made in the document, for a
+    /// rename or a quick fix. They are undone together.
+    fn carry_changes_to_cells(&mut self, cx: &mut Context<Self>) -> Result<()> {
         let Some(document) = &self.document else {
-            return;
+            return Ok(());
         };
-        let document = document.buffer.read(cx).text();
-        let renamed_lines = document.split('\n').collect::<Vec<_>>();
-        let mut changes = Vec::new();
-        for cell in &self.cells {
-            let rows = cell.start_row as usize..(cell.start_row + cell.row_count) as usize;
-            let Some(renamed) = renamed_lines.get(rows) else {
-                return;
-            };
-            let edits = text_diff(&cell.text, &renamed.join("\n"));
-            if !edits.is_empty() {
-                changes.push((cell.buffer.clone(), edits));
+        let buffer = document.buffer.read(cx);
+        let edits = buffer
+            .edits_since::<TextPoint>(&document.version_in_cells)
+            .map(|edit| (edit.old, buffer.text_for_range(edit.new).collect()))
+            .collect();
+        let changes = self.edit_cells(edits, cx);
+        // The document is made from the cells again, also when a change was refused.
+        self.cells_changed = true;
+        self.update_text(cx);
+        self.record_change(changes?, cx);
+        Ok(())
+    }
+
+    /// Lets the notebook undo a change to several cells at once.
+    fn record_change(&self, changes: CellChanges, cx: &mut Context<Self>) {
+        let transactions = changes
+            .into_iter()
+            .map(|(buffer, transaction)| (buffer.downgrade(), transaction.id))
+            .collect();
+        self.notebook
+            .update(cx, |notebook, _| notebook.record_text_change(transactions))
+            // The notebook was closed.
+            .ok();
+    }
+
+    /// Makes edits that a server gave for the document in the cells: all of them, or none
+    /// if one cannot be made.
+    fn edit_cells(
+        &self,
+        mut edits: Vec<(Range<TextPoint>, String)>,
+        cx: &mut Context<Self>,
+    ) -> Result<CellChanges> {
+        edits.sort_by_key(|(range, _)| (range.start, range.end));
+        let mut edits_by_cell: Vec<(usize, Vec<(Range<usize>, Arc<str>)>)> = Vec::new();
+        for (range, text) in edits {
+            for (index, range, text) in self.edit_in_cells(range, text, cx)? {
+                match edits_by_cell.last_mut() {
+                    Some((last_index, edits)) if *last_index == index => edits.push((range, text)),
+                    _ => edits_by_cell.push((index, vec![(range, text)])),
+                }
             }
         }
-        for (buffer, edits) in changes {
-            buffer.update(cx, |buffer, cx| {
-                buffer.finalize_last_transaction();
-                buffer.start_transaction();
-                buffer.edit(edits, None, cx);
-                buffer.end_transaction(cx);
-                buffer.finalize_last_transaction();
-            });
+        Ok(edits_by_cell
+            .into_iter()
+            .filter_map(|(index, edits)| {
+                let buffer = self.cells.get(index)?.buffer.clone();
+                let transaction =
+                    buffer.update(cx, |buffer, cx| edit_as_one_transaction(buffer, edits, cx))?;
+                Some((buffer, transaction))
+            })
+            .collect())
+    }
+
+    /// Translates one edit of the document to the cells it changes.
+    fn edit_in_cells(
+        &self,
+        range: Range<TextPoint>,
+        text: String,
+        cx: &App,
+    ) -> Result<Vec<(usize, Range<usize>, Arc<str>)>> {
+        let is_new_lines = range.is_empty() && range.start.column == 0 && text.ends_with('\n');
+        if is_new_lines {
+            return self
+                .new_lines_in_cell(range.start.row, &text, cx)
+                .map(|edit| vec![edit]);
         }
+
+        let mut edits = Vec::new();
+        for (index, cell) in self.cells.iter().enumerate() {
+            let end_row = cell.start_row + cell.row_count;
+            // A cell with no part in the edit, unless it is where text is inserted.
+            if range.start.row >= end_row
+                || range.end <= TextPoint::new(cell.start_row, 0) && !range.is_empty()
+                || range.is_empty() && range.start.row < cell.start_row
+            {
+                continue;
+            }
+            anyhow::ensure!(cell.is_python, "The change is in a cell that is not Python");
+            let ends_below = range.end.row >= end_row;
+            let has_more_cells =
+                range.start.row < cell.start_row || range.end > TextPoint::new(end_row, 0);
+            anyhow::ensure!(
+                text.is_empty() || !has_more_cells,
+                "The change would move code from one cell to another"
+            );
+
+            let buffer = cell.buffer.read(cx);
+            let to_offset = |point: TextPoint| {
+                let point = TextPoint::new(point.row - cell.start_row, point.column);
+                buffer.clip_point(point, Bias::Left).to_offset(buffer)
+            };
+            let mut start = to_offset(range.start.max(TextPoint::new(cell.start_row, 0)));
+            let mut text = text.as_str();
+            let end = if ends_below {
+                // The line break before the next cell is not a part of this one. When whole
+                // lines go, the one above takes its place.
+                text = text.strip_suffix('\n').unwrap_or(text);
+                let starts_line = range.start.column == 0 || range.start.row < cell.start_row;
+                if text.is_empty() && starts_line {
+                    start = start.saturating_sub(1);
+                }
+                buffer.len()
+            } else {
+                to_offset(range.end)
+            };
+            // The two texts have the same line lengths, so the same offsets.
+            let seen_by_server = cell.text.get(start..end);
+            let in_cell = buffer.text_for_range(start..end).collect::<String>();
+            anyhow::ensure!(
+                seen_by_server == Some(in_cell.as_str()),
+                "The change is in a line that only IPython understands"
+            );
+            edits.push((index, start..end, Arc::from(text)));
+        }
+        anyhow::ensure!(!edits.is_empty(), "The change is not in any cell");
+        Ok(edits)
+    }
+
+    /// Where to insert whole lines, which are usually an import at the top of the document.
+    fn new_lines_in_cell(
+        &self,
+        row: u32,
+        text: &str,
+        cx: &App,
+    ) -> Result<(usize, Range<usize>, Arc<str>)> {
+        // The top can be a `%%bash` cell, which the server sees as blank lines.
+        let below = self
+            .cells
+            .iter()
+            .enumerate()
+            .find(|(_, cell)| row < cell.start_row + cell.row_count && cell.is_python);
+        let last = || {
+            let mut cells = self.cells.iter().enumerate();
+            cells.rfind(|(_, cell)| cell.is_python)
+        };
+        let (index, cell) = below
+            .or_else(last)
+            .context("There is no Python cell to change")?;
+        let buffer = cell.buffer.read(cx);
+        let mut row = row.saturating_sub(cell.start_row);
+        // A cell magic has to stay on the first line.
+        if row == 0 && buffer.text_for_range(0..buffer.len().min(2)).eq(["%%"]) {
+            row = 1;
+        }
+        if row > buffer.max_point().row {
+            let text = format!("\n{}", text.trim_end_matches('\n'));
+            return Ok((index, buffer.len()..buffer.len(), text.into()));
+        }
+        let offset = TextPoint::new(row, 0).to_offset(buffer);
+        Ok((index, offset..offset, text.into()))
     }
 
     fn document_position(
@@ -1006,56 +1261,39 @@ impl CellsDocument {
     /// be in a cell above. Returns the transaction in the completion's own cell.
     fn apply_edits(
         &self,
-        mut edits: Vec<(Range<TextPoint>, String)>,
+        edits: Vec<(Range<TextPoint>, String)>,
         completion_buffer: &Entity<Buffer>,
         push_to_history: bool,
         cx: &mut Context<Self>,
     ) -> Option<Transaction> {
-        edits.sort_by_key(|(range, _)| (range.start, range.end));
-        let mut edits_by_cell: Vec<(Entity<Buffer>, Vec<_>)> = Vec::new();
-        for (mut range, text) in edits {
-            // An import goes to the top of the document, which can be a `%%bash` cell
-            // that the server sees as blank lines. Move it to the first Python below.
-            let cell_below = self
-                .cells
-                .iter()
-                .find(|cell| range.start.row < cell.start_row + cell.row_count && cell.is_python);
-            if let Some(cell) = cell_below
-                && range.start.row < cell.start_row
-            {
-                let start = TextPoint::new(cell.start_row, 0);
-                range = start..start;
-            }
-            let Some((cell, range)) = self.cell_range(range, cx) else {
-                continue;
-            };
-            let buffer = cell.buffer.clone();
-            match edits_by_cell.last_mut() {
-                Some((last_buffer, edits)) if *last_buffer == buffer => edits.push((range, text)),
-                _ => edits_by_cell.push((buffer, vec![(range, text)])),
-            }
+        let changes = self.edit_cells(edits, cx).log_err()?;
+        let (buffer, transaction) = changes
+            .into_iter()
+            .find(|(buffer, _)| buffer == completion_buffer)?;
+        if !push_to_history {
+            buffer.update(cx, |buffer, _| buffer.forget_transaction(transaction.id));
         }
-
-        let mut completion_transaction = None;
-        for (buffer, edits) in edits_by_cell {
-            let is_completion_buffer = buffer == *completion_buffer;
-            let transaction = buffer.update(cx, |buffer, cx| {
-                buffer.finalize_last_transaction();
-                buffer.start_transaction();
-                buffer.edit(edits, None, cx);
-                buffer.end_transaction(cx)?;
-                let transaction = buffer.finalize_last_transaction()?.clone();
-                if is_completion_buffer && !push_to_history {
-                    buffer.forget_transaction(transaction.id);
-                }
-                Some(transaction)
-            });
-            if is_completion_buffer {
-                completion_transaction = transaction;
-            }
-        }
-        completion_transaction
+        Some(transaction)
     }
+}
+
+/// What was done to each cell's buffer.
+type CellChanges = Vec<(Entity<Buffer>, Transaction)>;
+
+/// Keeps the edits apart from what was typed before and after them, for undo.
+fn edit_as_one_transaction(
+    buffer: &mut Buffer,
+    edits: Vec<(Range<usize>, Arc<str>)>,
+    cx: &mut Context<Buffer>,
+) -> Option<Transaction> {
+    if edits.is_empty() {
+        return None;
+    }
+    buffer.finalize_last_transaction();
+    buffer.start_transaction();
+    buffer.edit(edits, None, cx);
+    buffer.end_transaction(cx)?;
+    buffer.finalize_last_transaction().cloned()
 }
 
 /// Edits only the text between the first and last difference, so that anchors in the
@@ -1087,6 +1325,60 @@ fn replace_changed_text(buffer: &mut Buffer, new_text: &str, cx: &mut Context<Bu
     let old_range = start..old_text.len() - suffix;
     let replacement = new_text[start..new_text.len() - suffix].to_string();
     buffer.edit([(old_range, replacement)], None, cx);
+}
+
+/// The menu for a right click. The editor has one only for files, and most of what that
+/// offers besides these does nothing in a cell.
+fn cell_context_menu(
+    editor: &mut Editor,
+    point: DisplayPoint,
+    window: &mut Window,
+    cx: &mut Context<Editor>,
+) -> Option<Entity<ContextMenu>> {
+    let snapshot = editor.display_snapshot(cx);
+    let is_in_selection = editor
+        .selections
+        .disjoint_anchors()
+        .iter()
+        .chain(editor.selections.pending_anchor())
+        .any(|selection| {
+            let start = selection.start.to_display_point(&snapshot);
+            let end = selection.end.to_display_point(&snapshot);
+            (start..end).contains(&point)
+        });
+    if !is_in_selection {
+        // The commands act on where the cursor is.
+        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+            selections.select_display_ranges([point..point])
+        });
+    }
+    let focus = editor.focus_handle(cx);
+    Some(ContextMenu::build(window, cx, |menu, _, _| {
+        menu.context(focus)
+            .action("Go to Definition", Box::new(GoToDefinition::default()))
+            .action(
+                "Find All References",
+                Box::new(FindAllReferences::default()),
+            )
+            .separator()
+            .action("Rename Symbol", Box::new(editor::actions::Rename))
+            .action("Format Cell", Box::new(editor::actions::Format))
+            .action(
+                "Organize Imports",
+                Box::new(editor::actions::OrganizeImports),
+            )
+            .action(
+                "Show Code Actions",
+                Box::new(ToggleCodeActions {
+                    deployed_from: None,
+                    quick_launch: false,
+                }),
+            )
+            .separator()
+            .action("Cut", Box::new(editor::actions::Cut))
+            .action("Copy", Box::new(editor::actions::Copy))
+            .action("Paste", Box::new(editor::actions::Paste))
+    }))
 }
 
 /// Opens the definitions found from a cell. The editor would open another cell's buffer
@@ -1508,7 +1800,7 @@ impl SemanticsProvider for CellLanguageProvider {
         Some(cx.spawn(async move |cx| {
             let mut transaction = renamed.await?;
             if transaction.0.remove(&document).is_some() {
-                cells.update(cx, |cells, cx| cells.rename_in_cells(cx));
+                cells.update(cx, |cells, cx| cells.carry_changes_to_cells(cx))?;
             }
             // What is left are the project's files, which the editor opens for review. The
             // cells are in view already.
@@ -1538,6 +1830,79 @@ impl SemanticsProvider for CellLanguageProvider {
     fn supports_semantic_tokens(&self, _: &Entity<Buffer>, _: &mut App) -> bool {
         false
     }
+}
+
+impl CodeActionProvider for CellLanguageProvider {
+    fn id(&self) -> Arc<str> {
+        "notebook".into()
+    }
+
+    fn code_actions(
+        &self,
+        buffer: &Entity<Buffer>,
+        range: Range<TextAnchor>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Vec<CodeAction>>> {
+        let (Some(project), Some((_, document, start)), Some((_, _, end))) = (
+            self.project.upgrade(),
+            self.document_position(buffer, range.start, cx),
+            self.document_position(buffer, range.end, cx),
+        ) else {
+            return Task::ready(Ok(Vec::new()));
+        };
+        CodeActionProvider::code_actions(&project, &document, start..end, window, cx)
+    }
+
+    fn apply_code_action(
+        &self,
+        buffer: Entity<Buffer>,
+        action: CodeAction,
+        push_to_history: bool,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<ProjectTransaction>> {
+        let (Some(project), Some(cells), Some(document)) = (
+            self.project.upgrade(),
+            self.document.upgrade(),
+            self.document_buffer(cx),
+        ) else {
+            return Task::ready(Ok(ProjectTransaction::default()));
+        };
+        // The server's own answer would sort the imports of the whole notebook together.
+        if is_organize_imports(&action) {
+            let tidied = cells.update(cx, |cells, cx| {
+                cells.tidy_cells(vec![buffer], CellTidying::OrganizeImports, cx)
+            });
+            return cx.spawn(async move |_| {
+                tidied.await?;
+                Ok(ProjectTransaction::default())
+            });
+        }
+        let applied = project.update(cx, |project, cx| {
+            project.apply_code_action(document.clone(), action, push_to_history, cx)
+        });
+        cx.spawn(async move |cx| {
+            let mut transaction = applied.await?;
+            if transaction.0.remove(&document).is_some() {
+                cells.update(cx, |cells, cx| cells.carry_changes_to_cells(cx))?;
+            }
+            Ok(transaction)
+        })
+    }
+}
+
+fn is_organize_imports(action: &CodeAction) -> bool {
+    let LspAction::Action(action) = &action.lsp_action else {
+        return false;
+    };
+    let organize_imports = CodeActionKind::SOURCE_ORGANIZE_IMPORTS;
+    action.kind.as_ref().is_some_and(|kind| {
+        // Servers add their name, as in `source.organizeImports.ruff`.
+        kind.as_str()
+            .strip_prefix(organize_imports.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    })
 }
 
 fn all_rows(buffer: &Entity<Buffer>, cx: &App) -> Range<BufferRow> {
@@ -1608,6 +1973,9 @@ mod tests {
                     signature_help_provider: Some(Default::default()),
                     inlay_hint_provider: Some(lsp::OneOf::Left(true)),
                     rename_provider: Some(lsp::OneOf::Left(true)),
+                    references_provider: Some(lsp::OneOf::Left(true)),
+                    code_action_provider: Some(lsp::CodeActionProviderCapability::Simple(true)),
+                    document_formatting_provider: Some(lsp::OneOf::Left(true)),
                     diagnostic_provider: Some(lsp::DiagnosticServerCapabilities::Options(
                         Default::default(),
                     )),
@@ -1747,6 +2115,13 @@ mod tests {
             problem(lsp_range(0, 9, 12), "not an int", None),
             // On a line that the server sees differently.
             problem(lsp_range(3, 0, 1), "unused", None),
+            // About imports that end their cell, and about the code of two cells.
+            problem(lsp_range(0, 0, 12), "un-sorted imports", Some("I001")),
+            problem(
+                lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(3, 4)),
+                "split in two",
+                None,
+            ),
             problem(
                 lsp_range(4, 0, 9),
                 "`await` outside of an asynchronous function",
@@ -2008,13 +2383,374 @@ mod tests {
             format!("{}\n", renamed.join("\n")).replace("%mat", "#mat")
         );
 
-        cell_editor(&notebook, 2, cx).update_in(cx, |editor, window, cx| {
-            editor.undo(&Default::default(), window, cx)
-        });
+        edit_mode(&notebook, 2, cx);
+        assert!(undo_or_redo(
+            &notebook,
+            super::cell_history::HistoryDirection::Undo,
+            cx
+        ));
         assert_eq!(
             super::disk_sync::tests::sources(&notebook, cx)[2],
             "é = old(old)"
         );
+    }
+
+    fn edit_mode(notebook: &Entity<NotebookEditor>, index: usize, cx: &mut VisualTestContext) {
+        notebook.update_in(cx, |notebook, window, cx| {
+            notebook.selected_cell_index = index;
+            notebook.enter_edit_mode(&EnterEditMode, window, cx);
+        });
+    }
+
+    fn undo_or_redo(
+        notebook: &Entity<NotebookEditor>,
+        direction: super::cell_history::HistoryDirection,
+        cx: &mut VisualTestContext,
+    ) -> bool {
+        let applied = notebook.update_in(cx, |notebook, window, cx| {
+            notebook.apply_text_history(direction, window, cx)
+        });
+        cx.run_until_parked();
+        applied
+    }
+
+    /// Makes `edits` in the cells the way a quick fix does.
+    async fn quick_fix(
+        notebook: &Entity<NotebookEditor>,
+        server: &lsp::FakeLanguageServer,
+        cell: usize,
+        edits: Vec<(lsp::Range, &'static str)>,
+        cx: &mut VisualTestContext,
+    ) -> Result<()> {
+        server.set_request_handler::<lsp::request::CodeActionRequest, _, _>(move |params, _| {
+            let edits = edits
+                .iter()
+                .map(|(range, text)| lsp::TextEdit::new(*range, text.to_string()))
+                .collect();
+            let action = lsp::CodeAction {
+                title: "Fix".to_string(),
+                edit: Some(lsp::WorkspaceEdit {
+                    changes: Some([(params.text_document.uri, edits)].into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            async move { Ok(Some(vec![lsp::CodeActionOrCommand::CodeAction(action)])) }
+        });
+        let provider = cx.update(|_, cx| {
+            let document = notebook.read(cx).cells_document.as_ref().unwrap();
+            CellLanguageProvider {
+                document: document.downgrade(),
+                project: document.read(cx).project.clone(),
+            }
+        });
+        let buffer = cell_editor(notebook, cell, cx).read_with(cx, |editor, cx| {
+            editor.buffer().read(cx).as_singleton().unwrap()
+        });
+        let actions = cx.update(|window, cx| {
+            let start = buffer.read(cx).anchor_before(0);
+            provider.code_actions(&buffer, start..start, window, cx)
+        });
+        let action = actions.await?.remove(0);
+        let transaction = cx
+            .update(|window, cx| provider.apply_code_action(buffer, action, true, window, cx))
+            .await?;
+        assert!(transaction.0.is_empty(), "the hidden document would open");
+        cx.run_until_parked();
+        Ok(())
+    }
+
+    #[gpui::test]
+    async fn suzuri_quick_fixes_change_their_cells(cx: &mut TestAppContext) {
+        let original = [
+            "%%bash\nls",
+            "%%time\nos.path\nimport sys",
+            "a = !ls\nb = 1",
+        ];
+        let (_, notebook, server, cx) = open_python_notebook(&original, cx).await;
+        let sources = |cx: &mut VisualTestContext| super::disk_sync::tests::sources(&notebook, cx);
+        let undo = |cx: &mut VisualTestContext| {
+            notebook.update_in(cx, |notebook, window, cx| {
+                notebook.enter_command_mode(window, cx)
+            });
+            undo_or_redo(&notebook, super::cell_history::HistoryDirection::Undo, cx)
+        };
+
+        // An import at the top passes the shell cell and stays below the cell magic.
+        let top = lsp_range(0, 0, 0);
+        quick_fix(&notebook, &server, 1, vec![(top, "import os\n")], cx)
+            .await
+            .unwrap();
+        assert_eq!(sources(cx)[1], "%%time\nimport os\nos.path\nimport sys");
+        assert_eq!(
+            document_text(&notebook, cx),
+            "\n\n#%time\nimport os\nos.path\nimport sys\na = []#\nb = 1\n"
+        );
+        assert!(undo(cx));
+        assert_eq!(sources(cx), original);
+
+        // Removing a cell's last line also removes the line break above it.
+        let line = lsp::Range::new(lsp::Position::new(4, 0), lsp::Position::new(5, 0));
+        quick_fix(&notebook, &server, 1, vec![(line, "")], cx)
+            .await
+            .unwrap();
+        assert_eq!(sources(cx)[1], "%%time\nos.path");
+        assert_eq!(sources(cx)[2], original[2]);
+        assert!(undo(cx));
+
+        // Changes to two cells are one step.
+        let edits = vec![(lsp_range(3, 0, 2), "io"), (lsp_range(6, 0, 1), "c")];
+        quick_fix(&notebook, &server, 1, edits, cx).await.unwrap();
+        assert_eq!(sources(cx)[1], "%%time\nio.path\nimport sys");
+        assert_eq!(sources(cx)[2], "a = !ls\nc = 1");
+        assert!(undo(cx));
+        assert_eq!(sources(cx), original);
+
+        // The server saw something else in this line, so nothing is changed.
+        let edits = vec![(lsp_range(3, 0, 2), "io"), (lsp_range(5, 4, 7), "None")];
+        assert!(quick_fix(&notebook, &server, 1, edits, cx).await.is_err());
+        assert_eq!(sources(cx), original);
+        assert!(!document_text(&notebook, cx).contains("None"));
+    }
+
+    #[gpui::test]
+    async fn suzuri_only_the_edited_cell_marks_quick_fixes(cx: &mut TestAppContext) {
+        let (_, notebook, _server, cx) = open_python_notebook(&["a", "b"], cx).await;
+        let marked = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            notebook.read_with(cx, |notebook, cx| {
+                let cells = &notebook.cells_document.as_ref().unwrap().read(cx).cells;
+                cells
+                    .iter()
+                    .map(|cell| cell.shows_quick_fix_marker)
+                    .collect::<Vec<_>>()
+            })
+        };
+        edit_mode(&notebook, 1, cx);
+        assert_eq!(marked(cx), [Some(false), Some(true)]);
+        notebook.update_in(cx, |notebook, window, cx| {
+            notebook.enter_command_mode(window, cx)
+        });
+        assert_eq!(marked(cx), [Some(false), Some(false)]);
+    }
+
+    #[gpui::test]
+    async fn suzuri_change_to_several_cells_is_undone_at_once(cx: &mut TestAppContext) {
+        use super::cell_history::HistoryDirection::{Redo, Undo};
+        let original = ["a = 1", "a", "b"];
+        let (_, notebook, server, cx) = open_python_notebook(&original, cx).await;
+        let sources = |cx: &mut VisualTestContext| super::disk_sync::tests::sources(&notebook, cx);
+        let edits = vec![(lsp_range(0, 0, 1), "x"), (lsp_range(1, 0, 1), "x")];
+        quick_fix(&notebook, &server, 0, edits, cx).await.unwrap();
+        let changed = ["x = 1", "x", "b"];
+        assert_eq!(sources(cx), changed);
+
+        edit_mode(&notebook, 2, cx);
+        assert!(!undo_or_redo(&notebook, Undo, cx), "not this cell's change");
+        edit_mode(&notebook, 1, cx);
+        assert!(undo_or_redo(&notebook, Undo, cx));
+        assert_eq!(sources(cx), original);
+        edit_mode(&notebook, 0, cx);
+        assert!(undo_or_redo(&notebook, Redo, cx));
+        assert_eq!(sources(cx), changed);
+
+        // What was typed since stays.
+        edit_mode(&notebook, 1, cx);
+        cell_editor(&notebook, 1, cx).update_in(cx, |editor, window, cx| {
+            editor.move_to_end(&Default::default(), window, cx);
+            editor.insert(" + 1", window, cx);
+        });
+        assert!(!undo_or_redo(&notebook, Undo, cx), "the typing comes first");
+        edit_mode(&notebook, 0, cx);
+        assert!(undo_or_redo(&notebook, Undo, cx));
+        assert_eq!(sources(cx), ["a = 1", "a + 1", "b"]);
+
+        // In command mode, the latest change of either kind is undone.
+        let edits = vec![(lsp_range(0, 0, 1), "y")];
+        quick_fix(&notebook, &server, 0, edits, cx).await.unwrap();
+        notebook.update_in(cx, |notebook, window, cx| {
+            notebook.selected_cell_index = 2;
+            notebook.enter_command_mode(window, cx);
+            notebook.delete_cell(window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(sources(cx), ["y = 1", "a + 1"]);
+        assert!(
+            !undo_or_redo(&notebook, Undo, cx),
+            "the deletion comes first"
+        );
+        notebook.update_in(cx, |notebook, window, cx| {
+            assert!(notebook.apply_cell_history(Undo, window, cx));
+        });
+        assert!(undo_or_redo(&notebook, Undo, cx));
+        assert_eq!(sources(cx), ["a = 1", "a + 1", "b"]);
+        assert!(undo_or_redo(&notebook, Redo, cx));
+        assert_eq!(sources(cx), ["y = 1", "a + 1", "b"]);
+    }
+
+    #[gpui::test]
+    async fn suzuri_cells_are_formatted_one_by_one(cx: &mut TestAppContext) {
+        let original = ["import b\n%pip install c\nx=1;", "%%bash\nls=1", "y=2"];
+        let (project, notebook, server, cx) = open_python_notebook(&original, cx).await;
+        cx.update(|_, cx| {
+            cx.update_global(|store: &mut settings::SettingsStore, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.all_languages.defaults.formatter = Some(
+                        settings::FormatterList::Single(settings::Formatter::LanguageServer(
+                            settings::LanguageServerFormatterSpecifier::Current,
+                        )),
+                    );
+                });
+            })
+        });
+        let opened = Arc::new(std::sync::Mutex::new(HashMap::default()));
+        server.handle_notification::<lsp::notification::DidOpenTextDocument, _>({
+            let opened = opened.clone();
+            move |params, _| {
+                let document = params.text_document;
+                opened.lock().unwrap().insert(document.uri, document.text);
+            }
+        });
+        server.handle_notification::<lsp::notification::DidChangeTextDocument, _>({
+            let opened = opened.clone();
+            move |params, _| {
+                let mut opened = opened.lock().unwrap();
+                // The document of all cells was opened before this.
+                let Some(text) = opened.get_mut(&params.text_document.uri) else {
+                    return;
+                };
+                for change in params.content_changes {
+                    let Some(range) = change.range else {
+                        *text = change.text;
+                        continue;
+                    };
+                    let offset = |position: lsp::Position| {
+                        text.split_inclusive('\n')
+                            .take(position.line as usize)
+                            .map(str::len)
+                            .sum::<usize>()
+                            + position.character as usize
+                    };
+                    let range = offset(range.start)..offset(range.end);
+                    text.replace_range(range, &change.text);
+                }
+            }
+        });
+        // Puts spaces around `=`, and removes semicolons as ruff does.
+        let formatted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        server.set_request_handler::<lsp::request::Formatting, _, _>({
+            let formatted = formatted.clone();
+            move |params, _| {
+                let uri = params.text_document.uri;
+                let text = opened
+                    .lock()
+                    .unwrap()
+                    .get(&uri)
+                    .cloned()
+                    .unwrap_or_default();
+                formatted.lock().unwrap().push(text.clone());
+                let new_text = text.replace('=', " = ").replace(';', "") + "\n";
+                let end = lsp::Position::new(text.lines().count() as u32, 0);
+                let range = lsp::Range::new(lsp::Position::new(0, 0), end);
+                async move { Ok(Some(vec![lsp::TextEdit::new(range, new_text)])) }
+            }
+        });
+        let sources = |cx: &mut VisualTestContext| super::disk_sync::tests::sources(&notebook, cx);
+        let format = |cx: &mut VisualTestContext| {
+            notebook.update_in(cx, |notebook, window, cx| {
+                notebook.format_cells(&Default::default(), window, cx)
+            });
+            cx.run_until_parked();
+        };
+
+        edit_mode(&notebook, 2, cx);
+        format(cx);
+        assert_eq!(sources(cx), [original[0], original[1], "y = 2"]);
+
+        notebook.update_in(cx, |notebook, window, cx| {
+            notebook.enter_command_mode(window, cx)
+        });
+        formatted.lock().unwrap().clear();
+        format(cx);
+        assert_eq!(
+            sources(cx),
+            ["import b\n%pip install c\nx = 1;", original[1], "y  =  2"]
+        );
+        assert_eq!(
+            formatted.lock().unwrap()[0],
+            "import b\nsuzuri_cell_command_0_\nx=1;\n"
+        );
+        assert!(undo_or_redo(
+            &notebook,
+            super::cell_history::HistoryDirection::Undo,
+            cx
+        ));
+        assert_eq!(sources(cx), [original[0], original[1], "y = 2"]);
+        project.read_with(cx, |project, cx| {
+            let summary = project.diagnostic_summary(false, cx);
+            assert_eq!(summary.error_count + summary.warning_count, 0);
+        });
+    }
+
+    #[gpui::test]
+    async fn suzuri_references_are_listed_by_cell(cx: &mut TestAppContext) {
+        let (_, notebook, server, cx) =
+            open_python_notebook(&["def f():\n    pass", "if 1:\n    f()", "f"], cx).await;
+        server.set_request_handler::<lsp::request::References, _, _>(|params, _| async move {
+            let uri = params.text_document_position.text_document.uri;
+            assert_eq!(
+                params.text_document_position.position,
+                lsp::Position::new(0, 4)
+            );
+            let ranges = [lsp_range(4, 0, 1), lsp_range(0, 4, 5), lsp_range(3, 4, 5)];
+            Ok(Some(
+                ranges
+                    .map(|range| lsp::Location::new(uri.clone(), range))
+                    .to_vec(),
+            ))
+        });
+        edit_mode(&notebook, 0, cx);
+        cell_editor(&notebook, 0, cx).update_in(cx, |editor, window, cx| {
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([TextPoint::new(0, 4)..TextPoint::new(0, 4)])
+            });
+        });
+        for (always_list, expected) in [
+            (
+                false,
+                vec![("Cell 2, line 2", "f()"), ("Cell 3, line 1", "f")],
+            ),
+            (
+                true,
+                vec![
+                    ("Cell 1, line 1", "def f():"),
+                    ("Cell 2, line 2", "f()"),
+                    ("Cell 3, line 1", "f"),
+                ],
+            ),
+        ] {
+            let action = FindAllReferences {
+                always_open_multibuffer: always_list,
+                ..Default::default()
+            };
+            let references = notebook
+                .update_in(cx, |notebook, window, cx| {
+                    notebook.references_at_cursor(&action, window, cx)
+                })
+                .unwrap()
+                .await
+                .unwrap();
+            let listed = references
+                .iter()
+                .map(|reference| (reference.place.as_str(), reference.line.as_str()))
+                .collect::<Vec<_>>();
+            assert_eq!(listed, expected);
+            assert!(
+                references
+                    .iter()
+                    .all(|reference| &reference.line[reference.name.clone()] == "f")
+            );
+        }
     }
 
     #[gpui::test]

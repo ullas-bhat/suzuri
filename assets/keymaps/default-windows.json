@@ -1771,6 +1771,13 @@
       "escape": "editor::Cancel",
     },
   },
+  {
+    "context": "NotebookEditor > Editor && showing_code_actions",
+    "bindings": {
+      "enter": "editor::ConfirmCodeAction",
+      "escape": "editor::Cancel",
+    },
+  },
   // SUZURI: end
   // SUZURI: begin. Jupyter's classic command-mode keys. `!Editor` keeps them out of the
   // kernel picker's query, which can be open in command mode.
@@ -1792,6 +1799,9 @@
       "k": "menu::SelectPrevious",
       "i i": "notebook::InterruptKernel",
       "0 0": "notebook::RestartKernel",
+      // In a cell these apply to that cell, and here to all of them.
+      "shift-alt-f": "editor::Format",
+      "shift-alt-o": "editor::OrganizeImports",
     },
   },
   {

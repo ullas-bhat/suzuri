@@ -3345,6 +3345,11 @@ impl Editor {
         Some(*settled)
     }
 
+    // SUZURI: for editors without a project, such as a notebook's cells.
+    pub fn set_code_action_provider(&mut self, provider: Rc<dyn CodeActionProvider>) {
+        self.code_action_providers = vec![provider];
+    }
+
     pub fn set_custom_context_menu(
         &mut self,
         f: impl 'static

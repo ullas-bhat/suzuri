@@ -1920,6 +1920,10 @@ impl Render for NotebookEditor {
                     this.toggle_heading_picker(window, cx);
                 },
             ))
+            // See `language_server`.
+            .capture_action(cx.listener(Self::find_all_references))
+            .on_action(cx.listener(Self::format_cells))
+            .on_action(cx.listener(Self::organize_imports_in_cells))
             .on_action(cx.listener(Self::collapse_section))
             .on_action(cx.listener(Self::expand_section))
             .on_action(cx.listener(Self::run_selected_section))

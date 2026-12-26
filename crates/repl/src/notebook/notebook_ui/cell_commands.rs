@@ -511,6 +511,45 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
+    fn test_command_mode_formats_the_notebook(cx: &mut TestAppContext) {
+        let contexts = &["Workspace", "NotebookEditor notebook_mode=command"];
+        cx.update(|cx| {
+            for (keys, action) in [
+                (
+                    ["cmd-shift-i", "ctrl-shift-i", "shift-alt-f"],
+                    "editor::Format",
+                ),
+                (["alt-shift-o"; 3], "editor::OrganizeImports"),
+            ] {
+                for (index, key) in keys.into_iter().enumerate() {
+                    assert_eq!(
+                        default_actions(key, contexts, cx)[index],
+                        Some(action),
+                        "{key} in keymap {index}"
+                    );
+                }
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn test_code_actions_menu_keeps_enter_and_escape(cx: &mut TestAppContext) {
+        let menu_open = &[
+            "Workspace",
+            "NotebookEditor notebook_mode=edit",
+            "Editor menu showing_code_actions",
+        ];
+        cx.update(|cx| {
+            for (keys, action) in [
+                ("enter", "editor::ConfirmCodeAction"),
+                ("escape", "editor::Cancel"),
+            ] {
+                assert_eq!(default_actions(keys, menu_open, cx), [Some(action); 3]);
+            }
+        });
+    }
+
+    #[gpui::test]
     fn test_rename_box_keeps_enter_and_escape(cx: &mut TestAppContext) {
         let rename_box = &[
             "Workspace",

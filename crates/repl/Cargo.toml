@@ -43,6 +43,7 @@ jupyter-protocol.workspace = true
 language.workspace = true
 log.workspace = true
 # SUZURI: begin. Notebook cells use the project's language servers.
+fuzzy.workspace = true
 lsp.workspace = true
 # SUZURI: end
 markdown.workspace = true
