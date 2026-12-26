@@ -1056,6 +1056,40 @@ impl CodeCell {
         self.execution_duration
     }
 
+    // SUZURI: begin. Zed draws this above the outputs, where it pushes the cells below down.
+    /// Whether the cell is running, or how long its last run took. Drawn over the bottom
+    /// right corner of the cell, under the language's name in the top right one.
+    fn render_run_status(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+        let (icon, text) = if self.is_executing {
+            let icon = Icon::new(IconName::ArrowCircle)
+                .size(IconSize::XSmall)
+                .color(Color::Warning)
+                .with_rotate_animation(2)
+                .into_any_element();
+            (icon, "Running...".to_string())
+        } else {
+            let icon = Icon::new(IconName::Check)
+                .size(IconSize::XSmall)
+                .color(Color::Success)
+                .into_any_element();
+            (icon, Self::format_duration(self.execution_duration?))
+        };
+        Some(
+            h_flex()
+                .debug_selector(|| "run_status".into())
+                .absolute()
+                .bottom_1()
+                .right_2()
+                .px_2()
+                .gap_1()
+                .text_xs()
+                .text_color(cx.theme().colors().text_muted)
+                .child(icon)
+                .child(text),
+        )
+    }
+    // SUZURI: end
+
     fn format_duration(duration: Duration) -> String {
         let total_secs = duration.as_secs_f64();
         if total_secs < 1.0 {
@@ -1349,7 +1383,10 @@ impl Render for CodeCell {
                                 .flex()
                                 .size_full()
                                 .flex_1()
-                                .py_3()
+                                .pt_3()
+                                // SUZURI: room for the run status, also while there is none,
+                                // so that running a cell does not move the ones below it.
+                                .pb_6()
                                 .px_5()
                                 .rounded_lg()
                                 .border_1()
@@ -1371,15 +1408,16 @@ impl Render for CodeCell {
                                             .text_color(cx.theme().colors().text_muted)
                                             .child(name),
                                     )
-                                }),
+                                })
+                                // SUZURI
+                                .children(self.render_run_status(cx)),
                         ),
                     ),
             )
             .when(
-                self.has_outputs() || self.execution_duration.is_some() || self.is_executing,
+                // SUZURI: `render_run_status` draws the status, in the cell above.
+                self.has_outputs(),
                 |this| {
-                    let execution_time_label = self.execution_duration.map(Self::format_duration);
-                    let is_executing = self.is_executing;
                     this.child(
                         h_flex()
                             .w_full()
@@ -1398,56 +1436,6 @@ impl Render for CodeCell {
                                         .px_5()
                                         .rounded_lg()
                                         .border_1()
-                                        // execution status/time at the TOP
-                                        .when(
-                                            is_executing || execution_time_label.is_some(),
-                                            |this| {
-                                                let time_element = if is_executing {
-                                                    h_flex()
-                                                        .gap_1()
-                                                        .items_center()
-                                                        .child(
-                                                            Icon::new(IconName::ArrowCircle)
-                                                                .size(IconSize::XSmall)
-                                                                .color(Color::Warning)
-                                                                .with_rotate_animation(2)
-                                                                .into_any_element(),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(
-                                                                    cx.theme().colors().text_muted,
-                                                                )
-                                                                .child("Running..."),
-                                                        )
-                                                        .into_any_element()
-                                                } else if let Some(duration_text) =
-                                                    execution_time_label.clone()
-                                                {
-                                                    h_flex()
-                                                        .gap_1()
-                                                        .items_center()
-                                                        .child(
-                                                            Icon::new(IconName::Check)
-                                                                .size(IconSize::XSmall)
-                                                                .color(Color::Success),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(
-                                                                    cx.theme().colors().text_muted,
-                                                                )
-                                                                .child(duration_text),
-                                                        )
-                                                        .into_any_element()
-                                                } else {
-                                                    div().into_any_element()
-                                                };
-                                                this.child(div().mb_2().child(time_element))
-                                            },
-                                        )
                                         // output at bottom
                                         .child(
                                             div()
@@ -1717,6 +1705,51 @@ mod tests {
         window
     }
     // SUZURI: end
+
+    // SUZURI: see `render_run_status`.
+    #[gpui::test]
+    async fn suzuri_running_a_cell_does_not_change_its_height(cx: &mut TestAppContext) {
+        use gpui::size;
+
+        init_test(cx);
+        let window = open_cell_in_list(&code_cell(Vec::new()), size(px(600.), px(400.)), cx);
+        let (cell, list_state) = window
+            .read_with(cx, |view, _| (view.cell.clone(), view.list_state.clone()))
+            .unwrap();
+        let window = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        // Drawn by hand, because the running icon turns, which keeps `run_until_parked`
+        // from returning.
+        let draw = |window: &mut gpui::VisualTestContext| {
+            window.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+            let status = window.debug_bounds("run_status");
+            (list_state.bounds_for_item(0).unwrap(), status)
+        };
+
+        let (before, status) = draw(window);
+        assert!(status.is_none(), "a cell that never ran has no status");
+
+        cell.update(window, |cell, _| cell.start_execution());
+        let (running, status) = draw(window);
+        assert_eq!(running, before);
+        let status = status.unwrap();
+        assert!(status.top() > before.center().y, "{status:?} in {before:?}");
+        assert!(
+            status.left() > before.center().x,
+            "{status:?} in {before:?}"
+        );
+        assert!(
+            status.bottom() < before.bottom(),
+            "{status:?} in {before:?}"
+        );
+
+        cell.update(window, |cell, _| cell.finish_execution());
+        let (finished, status) = draw(window);
+        assert_eq!(finished, before);
+        assert!(status.is_some(), "the time it took");
+    }
 
     // SUZURI: see `outputs/output_scroll.rs`.
     #[gpui::test]

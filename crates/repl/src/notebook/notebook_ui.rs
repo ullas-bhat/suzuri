@@ -44,6 +44,8 @@ mod web_outputs;
 mod cell_commands;
 // SUZURI: open notebooks and their unsaved changes come back on the next start.
 mod session_restore;
+// SUZURI: scrolling on past the last cell.
+mod scroll_past_end;
 
 // SUZURI: groups of cells that run together.
 pub(super) mod cell_groups;
@@ -147,6 +149,8 @@ pub struct NotebookEditor {
     item_outline: Entity<outline::ItemOutline>,
     // See `session_restore`.
     session: session_restore::SessionState,
+    // See `scroll_past_end`.
+    tail_height: scroll_past_end::TailHeight,
     // SUZURI: end
 }
 
@@ -259,9 +263,13 @@ impl NotebookEditor {
 
         let this = cx.entity();
         // SUZURI: measure every cell up front so the scrollbar's thumb matches the whole
-        // notebook rather than the cells laid out so far.
-        let cell_list =
-            ListState::new(cell_count, gpui::ListAlignment::Top, px(1000.)).measure_all();
+        // notebook rather than the cells laid out so far. See `scroll_past_end` for the count.
+        let cell_list = ListState::new(
+            scroll_past_end::list_item_count(cell_count),
+            gpui::ListAlignment::Top,
+            px(1000.),
+        )
+        .measure_all();
 
         // SUZURI: begin. See `heading_outline`.
         let notebook = cx.weak_entity();
@@ -301,6 +309,7 @@ impl NotebookEditor {
             heading_outline,
             item_outline,
             session: Default::default(),
+            tail_height: Default::default(),
         };
         editor.watch_buffer(window, cx);
         editor.init_language_server(cx);
@@ -1747,9 +1756,15 @@ impl NotebookEditor {
         use ui::WithScrollbar as _;
         div()
             .size_full()
+            // Has to come before the list; see `scroll_past_end`.
+            .child(self.measure_tail())
             .child(
                 list(self.cell_list.clone(), move |index, window, cx| {
                     view.update(cx, |this, cx| {
+                        // The empty space after the last cell.
+                        if index >= this.cell_order.len() {
+                            return div().h(this.tail_height.get()).into_any_element();
+                        }
                         // A cell under a collapsed heading stays in the list, with no height.
                         if this.is_cell_hidden(index) {
                             return gpui::Empty.into_any_element();

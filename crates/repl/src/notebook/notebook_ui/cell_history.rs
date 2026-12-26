@@ -161,7 +161,7 @@ impl NotebookEditor {
         scroll_top.item_ix = index_of(topmost_cell)
             .unwrap_or(scroll_top.item_ix)
             .min(self.cell_order.len().saturating_sub(1));
-        self.cell_list.reset(self.cell_order.len());
+        self.reset_cell_list();
         self.cell_list.scroll_to(scroll_top);
         if !self.cell_order.is_empty() {
             self.cell_list

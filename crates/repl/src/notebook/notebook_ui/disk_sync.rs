@@ -266,7 +266,7 @@ impl NotebookEditor {
             scroll_top.item_ix = index;
         }
         self.selected_cell_index = selected_cell_index.min(self.cell_order.len().saturating_sub(1));
-        self.cell_list.reset(self.cell_order.len());
+        self.reset_cell_list();
         self.cell_list.scroll_to(scroll_top);
         self.clear_cell_history();
         if replaced_focused_cell {

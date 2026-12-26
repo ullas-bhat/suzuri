@@ -304,7 +304,7 @@ impl NotebookEditor {
 
         self.cell_order = cell_order;
         self.cell_map = cell_map;
-        self.cell_list.reset(self.cell_order.len());
+        self.reset_cell_list();
         self.clear_cell_history();
         self.synced_contents.outputs_changed = outputs_changed;
         self.synced_contents.file_changed_while_closed = file_changed;

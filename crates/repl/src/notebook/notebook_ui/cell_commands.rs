@@ -274,7 +274,10 @@ pub(super) mod tests {
         notebook.update_in(cx, |notebook, window, _| {
             assert!(matches!(notebook.notebook_mode, NotebookMode::Command));
             assert!(notebook.focus_handle.is_focused(window));
-            assert_eq!(notebook.cell_list.item_count(), notebook.cell_order.len());
+            assert_eq!(
+                notebook.cell_list.item_count(),
+                scroll_past_end::list_item_count(notebook.cell_order.len())
+            );
             assert_eq!(notebook.cell_map.len(), notebook.cell_order.len());
             notebook.selected_cell_index
         })
