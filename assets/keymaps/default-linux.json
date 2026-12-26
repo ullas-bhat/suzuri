@@ -1601,8 +1601,10 @@
       "alt-right": "dev::EditPredictionContextGoForward",
     },
   },
+  // SUZURI: `!Picker` in the notebook contexts marked below keeps their keys out of the
+  // kernel picker, which is drawn inside the notebook and whose query is an editor too.
   {
-    "context": "NotebookEditor",
+    "context": "NotebookEditor && !Picker", // SUZURI
     "bindings": {
       "shift-enter": "notebook::RunAndAdvance",
       "ctrl-enter": "notebook::Run",
@@ -1616,7 +1618,7 @@
     },
   },
   {
-    "context": "NotebookEditor && notebook_mode == command",
+    "context": "NotebookEditor && notebook_mode == command && !Picker", // SUZURI
     "bindings": {
       // SUZURI: begin. Collapse and expand the cells under a heading and hide a single
       // cell, as in VS Code, and list the notebook's headings.
@@ -1653,7 +1655,7 @@
   },
   // SUZURI: end
   {
-    "context": "NotebookEditor > Editor",
+    "context": "NotebookEditor > Editor && !Picker", // SUZURI
     "bindings": {
       "enter": "editor::Newline",
       "shift-enter": "notebook::RunAndAdvance",
@@ -1700,7 +1702,7 @@
     },
   },
   {
-    "context": "NotebookEditor || (NotebookEditor > Editor)",
+    "context": "(NotebookEditor && !Picker) || (NotebookEditor > Editor && !Picker)",
     "bindings": {
       "ctrl-enter": "notebook::Run",
       "alt-enter": "notebook::RunAndInsertBelow",

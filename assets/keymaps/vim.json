@@ -1259,7 +1259,7 @@
     },
   },
   {
-    "context": "NotebookEditor && notebook_mode == command",
+    "context": "NotebookEditor && notebook_mode == command && !Picker", // SUZURI
     "bindings": {
       "j": "menu::SelectNext",
       "k": "menu::SelectPrevious",
