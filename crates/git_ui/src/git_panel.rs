@@ -21,6 +21,8 @@ use crate::{branch_picker, picker_prompt, render_remote_button};
 use crate::{
     git_panel_settings::GitPanelSettings, git_status_icon, repository_selector::RepositorySelector,
 };
+// SUZURI: see `open_diff`.
+use crate::{notebook_diff, notebook_diff_view::NotebookDiffView};
 use agent_settings::{AgentSettings, UserAgentsMd};
 use anyhow::Context as _;
 use askpass::AskPassDelegate;
@@ -3009,6 +3011,23 @@ impl GitPanel {
             let target =
                 Self::diff_target_for_section(self.section_for_entry_index(selected_index));
 
+            // SUZURI: begin. A notebook's changes open cell by cell, in a tab of their own.
+            if notebook_diff::is_notebook(&entry.repo_path) {
+                NotebookDiffView::open_or_focus(
+                    entry.clone(),
+                    git_repo.clone(),
+                    Self::diff_base_for_section(self.section_for_entry_index(selected_index)),
+                    false,
+                    self.workspace.clone(),
+                    window,
+                    cx,
+                )
+                .detach_and_notify_err(self.workspace.clone(), window, cx);
+                self.list_focus_handle.focus(window, cx);
+                return Some(());
+            }
+            // SUZURI: end
+
             if target == DiffTarget::Uncommitted
                 && let Some(project_diff) = workspace.read(cx).active_item_as::<ProjectDiff>(cx)
                 && let Some(project_path) = project_diff.read(cx).active_project_path(cx)
@@ -3059,6 +3078,21 @@ impl GitPanel {
         };
 
         for (entry, section) in self.effective_file_rows() {
+            // SUZURI: begin. See `open_diff`.
+            if notebook_diff::is_notebook(&entry.repo_path) {
+                NotebookDiffView::open_or_focus(
+                    entry,
+                    repository.clone(),
+                    Self::diff_base_for_section(section),
+                    true,
+                    self.workspace.clone(),
+                    window,
+                    cx,
+                )
+                .detach_and_notify_err(self.workspace.clone(), window, cx);
+                continue;
+            }
+            // SUZURI: end
             SoloDiffView::open_or_focus(
                 entry,
                 repository.clone(),
@@ -14732,6 +14766,56 @@ mod tests {
             );
             assert!(panel.original_commit_message.is_none());
         });
+    }
+
+    // SUZURI: a click on a notebook shows its cells, and one on another file does not.
+    #[gpui::test]
+    async fn suzuri_notebooks_open_cell_by_cell(cx: &mut TestAppContext) {
+        init_test(cx);
+        let notebook = |source: &str| {
+            json!({ "cells": [{ "cell_type": "code", "source": source }] }).to_string()
+        };
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/project"),
+            json!({ ".git": {}, "a.ipynb": notebook("x = 2"), "b.txt": "new\n" }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            path!("/project/.git").as_ref(),
+            &[("a.ipynb", notebook("x = 1")), ("b.txt", "old\n".into())],
+        );
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window_handle
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        let panel = workspace.update_in(cx, GitPanel::new);
+        cx.update_window_entity(&panel, |panel, _, _| {
+            std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
+        })
+        .await;
+
+        for (path, opens_cells) in [("a.ipynb", true), ("b.txt", false)] {
+            for secondary in [false, true] {
+                panel.update_in(cx, |panel, window, cx| {
+                    panel.selected_entry = panel.entries.iter().position(|entry| {
+                        entry
+                            .status_entry()
+                            .is_some_and(|entry| entry.repo_path == repo_path(path))
+                    });
+                    assert!(panel.selected_entry.is_some());
+                    panel.open_selected_entry_on_click(secondary, window, cx);
+                });
+                cx.run_until_parked();
+                workspace.read_with(cx, |workspace, cx| {
+                    let item = workspace.active_item_as::<NotebookDiffView>(cx);
+                    assert_eq!(item.is_some(), opens_cells, "{path}");
+                });
+            }
+        }
     }
 
     #[gpui::test]

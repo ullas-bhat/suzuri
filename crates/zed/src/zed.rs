@@ -34,6 +34,8 @@ use futures::{StreamExt, channel::mpsc, select_biased};
 use git_ui::branch_diff::BranchDiffToolbar;
 use git_ui::commit_view::CommitViewToolbar;
 use git_ui::git_panel::GitPanel;
+// SUZURI: the toolbar of a notebook's diff.
+use git_ui::notebook_diff_view::NotebookDiffToolbar;
 use git_ui::project_diff::ProjectDiffToolbar;
 use git_ui::solo_diff_view::{SoloDiffGitToolbar, SoloDiffStyleToolbar};
 use git_ui::staged_diff::StagedDiffToolbar;
@@ -1527,6 +1529,10 @@ fn initialize_pane(
             toolbar.add_item(branch_diff_toolbar, window, cx);
             let solo_diff_git_toolbar = cx.new(SoloDiffGitToolbar::new);
             toolbar.add_item(solo_diff_git_toolbar, window, cx);
+            // SUZURI: begin. The toolbar of a notebook's diff.
+            let notebook_diff_toolbar = cx.new(NotebookDiffToolbar::new);
+            toolbar.add_item(notebook_diff_toolbar, window, cx);
+            // SUZURI: end
             let commit_view_toolbar = cx.new(|_| CommitViewToolbar::new());
             toolbar.add_item(commit_view_toolbar, window, cx);
             let agent_diff_toolbar = cx.new(AgentDiffToolbar::new);

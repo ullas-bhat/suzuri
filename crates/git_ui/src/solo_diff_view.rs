@@ -140,7 +140,8 @@ impl SoloDiffView {
         })
     }
 
-    async fn buffer_diff_for_diff_base(
+    // SUZURI: also used by `notebook_diff_view`.
+    pub(crate) async fn buffer_diff_for_diff_base(
         project: &Entity<Project>,
         worktree_buffer: Entity<Buffer>,
         diff_base: &DiffBase,
@@ -891,6 +892,34 @@ impl SoloDiffStyleToolbar {
     }
 }
 
+// SUZURI: see `notebook_diff_view`.
+impl SoloDiffStyleToolbar {
+    fn show_notebook_cells(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(solo_diff) = self.solo_diff() else {
+            return;
+        };
+        let solo_diff = solo_diff.read(cx);
+        let repository = solo_diff.repository.clone();
+        let Some(entry) = repository.read(cx).status_for_path(&solo_diff.repo_path) else {
+            return;
+        };
+        let entry = GitStatusEntry {
+            repo_path: solo_diff.repo_path.clone(),
+            status: entry.status,
+            staging: entry.status.staging(),
+            diff_stat: entry.diff_stat,
+        };
+        crate::open_file_diff(
+            entry,
+            repository,
+            solo_diff.diff_base.clone(),
+            solo_diff.workspace.clone(),
+            window,
+            cx,
+        );
+    }
+}
+
 impl EventEmitter<ToolbarItemEvent> for SoloDiffStyleToolbar {}
 
 impl ToolbarItemView for SoloDiffStyleToolbar {
@@ -951,6 +980,20 @@ impl Render for SoloDiffStyleToolbar {
                     })),
             )
             .child(DiffStyleControls::new(editor_entity))
+            // SUZURI: begin. Back from a notebook's JSON to its cells.
+            .when(
+                crate::notebook_diff::is_notebook(&solo_diff.read(cx).repo_path),
+                |this| {
+                    this.child(
+                        Button::new("solo-diff-notebook-cells", "Show Cells")
+                            .tooltip(Tooltip::text("Show the changes cell by cell"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.show_notebook_cells(window, cx)
+                            })),
+                    )
+                },
+            )
+            // SUZURI: end
             .child(Divider::vertical().mr_1())
             .when_some(
                 show_status_icon.then_some(status).flatten(),
@@ -1372,7 +1415,8 @@ mod tests {
     }
 }
 
-fn diff_base_label(diff_base: &DiffBase) -> &'static str {
+// SUZURI: also used by `notebook_diff_view`.
+pub(crate) fn diff_base_label(diff_base: &DiffBase) -> &'static str {
     match diff_base {
         DiffBase::Head | DiffBase::Merge { .. } => "Uncommitted",
         DiffBase::Index => "Unstaged",

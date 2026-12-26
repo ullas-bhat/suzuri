@@ -34,6 +34,7 @@ use workspace::{
 use crate::{
     commit_view::CommitView,
     git_panel::{GitPanel, GitStatusEntry, RemoteOperationKind},
+    notebook_diff_view::NotebookDiffView,
     solo_diff_view::SoloDiffView,
     text_diff_view::TextDiffView,
 };
@@ -53,6 +54,10 @@ pub mod git_picker;
 mod git_runtime_diagnostics;
 mod git_timestamp;
 pub mod multi_diff_view;
+// SUZURI: begin. Changes to notebooks, cell by cell.
+mod notebook_diff;
+pub mod notebook_diff_view;
+// SUZURI: end
 pub mod picker_prompt;
 pub mod project_diff;
 pub(crate) mod remote_output;
@@ -364,6 +369,21 @@ fn open_file_diff(
     cx: &mut App,
 ) {
     window.defer(cx, move |window, cx| {
+        // SUZURI: begin. See `notebook_diff_view`.
+        if notebook_diff::is_notebook(&entry.repo_path) {
+            NotebookDiffView::open_or_focus(
+                entry,
+                repository,
+                diff_base,
+                true,
+                workspace.clone(),
+                window,
+                cx,
+            )
+            .detach_and_notify_err(workspace, window, cx);
+            return;
+        }
+        // SUZURI: end
         SoloDiffView::open_or_focus(entry, repository, diff_base, workspace.clone(), window, cx)
             .detach_and_notify_err(workspace, window, cx);
     });
