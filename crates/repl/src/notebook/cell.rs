@@ -779,6 +779,8 @@ pub struct CodeCell {
     is_executing: bool,
     // SUZURI: the run groups the file has for this cell, to tell when they are unsaved.
     saved_run_groups: RunGroups,
+    // SUZURI: counts changes to `outputs`; see `session_restore`.
+    outputs_revision: usize,
 }
 
 impl EventEmitter<CellEvent> for CodeCell {}
@@ -861,6 +863,7 @@ impl CodeCell {
         Self {
             // SUZURI: set before `metadata` moves into the cell.
             saved_run_groups: RunGroups::of(&metadata),
+            outputs_revision: 0,
             id,
             metadata,
             execution_count,
@@ -924,10 +927,28 @@ impl CodeCell {
     }
 
     pub fn to_nbformat_cell(&self, cx: &App) -> nbformat::v4::Cell {
+        // SUZURI: split, so that the cell can be had without copying its outputs.
+        self.nbformat_cell_with_outputs(self.outputs_to_nbformat(), cx)
+    }
+
+    // SUZURI: begin. See `session_restore`.
+    pub(super) fn to_nbformat_cell_without_outputs(&self, cx: &App) -> nbformat::v4::Cell {
+        self.nbformat_cell_with_outputs(Vec::new(), cx)
+    }
+
+    /// Changes whenever the outputs do.
+    pub(super) fn outputs_revision(&self) -> usize {
+        self.outputs_revision
+    }
+    // SUZURI: end
+
+    fn nbformat_cell_with_outputs(
+        &self,
+        outputs: Vec<nbformat::v4::Output>,
+        cx: &App,
+    ) -> nbformat::v4::Cell {
         let source = self.current_source(cx);
         let source_lines: Vec<String> = split_source_lines(&source);
-
-        let outputs = self.outputs_to_nbformat();
 
         nbformat::v4::Cell::Code {
             id: self.id.clone(),
@@ -938,7 +959,7 @@ impl CodeCell {
         }
     }
 
-    fn outputs_to_nbformat(&self) -> Vec<nbformat::v4::Output> {
+    pub(super) fn outputs_to_nbformat(&self) -> Vec<nbformat::v4::Output> {
         self.outputs
             .iter()
             .map(|output| output.serialized.clone())
@@ -963,6 +984,7 @@ impl CodeCell {
 
     pub fn clear_outputs(&mut self) {
         self.outputs.clear();
+        self.outputs_revision += 1; // SUZURI
         self.execution_duration = None;
     }
 
@@ -1018,6 +1040,7 @@ impl CodeCell {
                 traceback: error_message.lines().map(|line| line.to_string()).collect(),
             }),
         });
+        self.outputs_revision += 1; // SUZURI
         self.execution_start_time = None;
         self.is_executing = false;
         cx.notify();
@@ -1046,6 +1069,8 @@ impl CodeCell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // SUZURI: most messages add an output, and the others are rare.
+        self.outputs_revision += 1;
         match &message.content {
             JupyterMessageContent::StreamContent(stream) => {
                 self.outputs.push(CellOutput {

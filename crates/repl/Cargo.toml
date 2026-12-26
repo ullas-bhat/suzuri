@@ -27,6 +27,9 @@ clock.workspace = true
 # SUZURI: end
 collections.workspace = true
 command_palette_hooks.workspace = true
+# SUZURI: begin. Open notebooks are restored on the next start.
+db.workspace = true
+# SUZURI: end
 editor.workspace = true
 feature_flags.workspace = true
 file_icons.workspace = true
@@ -62,6 +65,9 @@ serde_json.workspace = true
 settings.workspace = true
 shlex.workspace = true
 smol.workspace = true
+# SUZURI: begin. A notebook that crashed Suzuri twice is not restored.
+suzuri_recovery.workspace = true
+# SUZURI: end
 telemetry.workspace = true
 terminal.workspace = true
 terminal_view.workspace = true
@@ -79,6 +85,8 @@ zed_actions.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+# SUZURI: for the tests of restoring notebooks.
+db = { workspace = true, features = ["test-support"] }
 editor = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 http_client = { workspace = true, features = ["test-support"] }

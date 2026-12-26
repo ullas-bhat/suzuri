@@ -91,6 +91,35 @@ impl Sections {
         &self.headings
     }
 
+    /// The collapsed sections and the folded cells, by position. See `session_restore`.
+    pub(super) fn closed_cells(&self, cell_order: &[CellId]) -> (Vec<usize>, Vec<usize>) {
+        let positions = |ids: &HashSet<CellId>| {
+            cell_order
+                .iter()
+                .enumerate()
+                .filter_map(|(index, id)| ids.contains(id).then_some(index))
+                .collect()
+        };
+        (positions(&self.collapsed), positions(&self.folded))
+    }
+
+    /// Closes the cells that `closed_cells` returned.
+    pub(super) fn close_cells(
+        &mut self,
+        cell_order: &[CellId],
+        collapsed: &[usize],
+        folded: &[usize],
+    ) {
+        let ids = |positions: &[usize]| {
+            positions
+                .iter()
+                .filter_map(|index| cell_order.get(*index).cloned())
+                .collect()
+        };
+        self.collapsed = ids(collapsed);
+        self.folded = ids(folded);
+    }
+
     fn rebuild(&mut self, cell_order: &[CellId]) {
         let parsed = &self.parsed;
         let headings_in = |index: usize| {

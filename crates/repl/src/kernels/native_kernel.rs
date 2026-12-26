@@ -189,6 +189,11 @@ impl NativeRunningKernel {
                 .command(&connection_path, cx.background_executor())
                 .await?;
             cmd.current_dir(&working_directory);
+            // SUZURI: a force quit runs none of the code that kills the kernel. With this,
+            // which is also how Jupyter does it, ipykernel exits by itself once the process
+            // that started it is gone. On Windows the variable holds a handle instead.
+            #[cfg(unix)]
+            cmd.env("JPY_PARENT_PID", std::process::id().to_string());
 
             let mut process = util::process::Child::spawn(
                 cmd,
