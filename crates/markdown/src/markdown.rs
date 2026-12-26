@@ -7071,10 +7071,10 @@ mod tests {
             narrow.run_until_parked();
             left(&mut narrow)
         };
-        let first = drag(10., 40.);
-        assert!(first < px(-30.), "{first:?}");
-        let second = drag(40., 70.);
-        assert!(second < first - px(30.), "{second:?}");
+        let away = drag(10., 100.);
+        assert!(away < px(-90.), "{away:?}");
+        let back = drag(100., 10.);
+        assert!(back > px(-5.), "{back:?}");
     }
 
     #[gpui::test]
