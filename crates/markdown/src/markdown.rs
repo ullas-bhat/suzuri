@@ -137,6 +137,10 @@ pub struct MarkdownStyle {
     /// Show link destinations and image alt text in labels rather than interactive content.
     pub links_as_text: bool,
     pub table_columns_min_size: bool,
+    // SUZURI: used for the tables in notebook outputs, such as wide dataframes.
+    /// Gives columns the width of their content, up to this one, rather than shrinking
+    /// them to fit. A table that is too wide then scrolls sideways.
+    pub table_max_column_width: Option<Pixels>,
     pub soft_break_as_hard_break: bool,
     pub rounded_images: bool,
     /// Theme used for palette lookups during rendering. Falls back to the
@@ -175,6 +179,8 @@ impl Default for MarkdownStyle {
             prevent_mouse_interaction: false,
             links_as_text: false,
             table_columns_min_size: false,
+            // SUZURI: see the field.
+            table_max_column_width: None,
             soft_break_as_hard_break: false,
             rounded_images: true,
             theme: None,
@@ -3289,6 +3295,45 @@ impl Element for MarkdownElement {
                             builder.table.start(alignments.clone());
 
                             let column_count = alignments.len();
+                            // SUZURI: begin. See `table_max_column_width`. Only what is
+                            // around the grid scrolls, so the grid never has to shrink.
+                            if self.style.table_max_column_width.is_some() {
+                                builder.push_div(
+                                    div()
+                                        .id(("table", range.start))
+                                        .debug_selector(|| "markdown_table_viewport".into())
+                                        .flex()
+                                        .w_full()
+                                        // Keeps the scrollbar off the last row.
+                                        .pb_3()
+                                        // Vertical scrolling is left to what the table is in.
+                                        .restrict_scroll_to_axis()
+                                        .custom_scrollbars(
+                                            Scrollbars::new(ScrollAxes::Horizontal)
+                                                .id(("markdown-table-scrollbar", range.start))
+                                                .theme(theme.clone())
+                                                .notify_content(),
+                                            window,
+                                            cx,
+                                        ),
+                                    range,
+                                    markdown_end,
+                                );
+                                builder.push_div(
+                                    div()
+                                        .debug_selector(|| "markdown_table".into())
+                                        .flex_none()
+                                        .grid()
+                                        .grid_cols_max_content(column_count as u16)
+                                        .border(px(1.5))
+                                        .border_color(colors.border)
+                                        .rounded_sm(),
+                                    range,
+                                    markdown_end,
+                                );
+                                continue;
+                            }
+                            // SUZURI: end
                             builder.push_div(div().flex(), range, markdown_end);
                             builder.push_div(
                                 div()
@@ -3355,6 +3400,10 @@ impl Element for MarkdownElement {
                                 .border_color(colors.border)
                                 .px(self.style.table_cell_padding.x)
                                 .py(self.style.table_cell_padding.y)
+                                // SUZURI: see the field.
+                                .when_some(self.style.table_max_column_width, |this, width| {
+                                    this.max_w(width)
+                                })
                                 .when(is_header, |this| this.bg(colors.title_bar_background))
                                 .when(!is_header && row_index % 2 == 1, |this| {
                                     this.bg(colors.panel_background)
@@ -6930,6 +6979,82 @@ mod tests {
                 "column {index} width does not match expected width"
             );
         }
+    }
+
+    // SUZURI: see `MarkdownStyle::table_max_column_width`.
+    #[gpui::test]
+    fn suzuri_wide_table_keeps_its_columns_and_scrolls_sideways(cx: &mut TestAppContext) {
+        ensure_theme_initialized(cx);
+
+        struct TableView {
+            markdown: Entity<Markdown>,
+        }
+
+        impl Render for TableView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let style = MarkdownStyle {
+                    table_max_column_width: Some(px(200.)),
+                    ..Default::default()
+                };
+                div()
+                    .size_full()
+                    .child(MarkdownElement::new(self.markdown.clone(), style))
+            }
+        }
+
+        let open = |width: f32, cx: &mut TestAppContext| {
+            let window = cx.open_window(size(px(width), px(600.)), |_, cx| {
+                let markdown = cx.new(|cx| Markdown::new(REVIEW_TABLE.into(), None, None, cx));
+                TableView { markdown }
+            });
+            cx.run_until_parked();
+            gpui::VisualTestContext::from_window(window.into(), cx)
+        };
+
+        let mut wide = open(1200., cx);
+        let table = wide.debug_bounds("markdown_table").unwrap();
+        assert!(table.size.width < px(1200.), "the table hugs its columns");
+        let columns: Vec<_> = (0..5)
+            .map(|column| {
+                let selector: &'static str = format!("markdown_table_cell_1_{column}").leak();
+                (selector, wide.debug_bounds(selector).unwrap().size.width)
+            })
+            .collect();
+        assert_eq!(
+            columns[4].1,
+            px(200.),
+            "long text wraps at the widest column"
+        );
+
+        let mut narrow = open(200., cx);
+        for (selector, width) in &columns {
+            assert_eq!(narrow.debug_bounds(selector).unwrap().size.width, *width);
+        }
+        let viewport = narrow.debug_bounds("markdown_table_viewport").unwrap();
+        assert_eq!(viewport.size.width, px(200.));
+
+        let left =
+            |cx: &mut gpui::VisualTestContext| cx.debug_bounds("markdown_table").unwrap().origin.x;
+        let mut scroll = |x: f32, y: f32| {
+            narrow.simulate_event(gpui::ScrollEvent {
+                position: viewport.origin + point(px(20.), px(20.)),
+                delta: gpui::ScrollDelta::Pixels(point(px(x), px(y))),
+                ..Default::default()
+            });
+            narrow.run_until_parked();
+            left(&mut narrow)
+        };
+        assert_eq!(
+            scroll(0., -50.),
+            px(0.),
+            "vertical scrolling isn't the table's"
+        );
+        assert_eq!(scroll(-50., 0.), px(-50.));
+        assert_eq!(
+            scroll(-5000., 0.),
+            px(200.) - table.size.width,
+            "the last column can be reached"
+        );
     }
 
     #[gpui::test]

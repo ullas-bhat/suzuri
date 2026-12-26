@@ -52,5 +52,10 @@ impl Render for MarkdownView {
 }
 
 fn markdown_style(window: &Window, cx: &App) -> MarkdownStyle {
-    MarkdownStyle::themed(MarkdownFont::Editor, window, cx)
+    let mut style = MarkdownStyle::themed(MarkdownFont::Editor, window, cx);
+    // SUZURI: a dataframe's columns keep their width, and the table scrolls sideways.
+    // This is about 60 characters, more than pandas puts in a cell. Longer text wraps.
+    let font_size = style.base_text_style.font_size.to_pixels(window.rem_size());
+    style.table_max_column_width = Some(font_size * 36.);
+    style
 }

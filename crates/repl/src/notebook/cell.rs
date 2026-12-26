@@ -1748,6 +1748,90 @@ mod tests {
         }
     }
 
+    // SUZURI: see `MarkdownStyle::table_max_column_width`.
+    #[gpui::test]
+    async fn suzuri_wide_dataframes_scroll_sideways_in_a_cell(cx: &mut TestAppContext) {
+        use gpui::{ListAlignment, ListState, ScrollDelta, ScrollEvent, list, point, size};
+
+        struct CellInList {
+            cell: Entity<CodeCell>,
+            list_state: ListState,
+        }
+
+        impl Render for CellInList {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let cell = self.cell.clone();
+                list(self.list_state.clone(), move |index, _, _| match index {
+                    0 => cell.clone().into_any_element(),
+                    _ => div().h(px(2000.)).into_any_element(),
+                })
+                .size_full()
+            }
+        }
+
+        init_test(cx);
+        let cells = |tag: &str, text: &str| format!("<{tag}>{text}</{tag}>").repeat(30);
+        let pandas = format!(
+            "<div>\n<style scoped>\n.dataframe thead th {{ text-align: right; }}\n</style>\n\
+             <table border=\"1\" class=\"dataframe\">\n<thead>\n<tr><th></th>{}</tr>\n</thead>\n\
+             <tbody>\n<tr><th>0</th>{}</tr>\n</tbody>\n</table>\n</div>",
+            cells("th", "a_long_column_name"),
+            cells("td", "0.484067"),
+        );
+        let polars = format!(
+            "<div><style>.dataframe > thead > tr {{ text-align: right; }}</style>\
+             <small>shape: (1, 30)</small><table border=\"1\" class=\"dataframe\"><thead>\
+             <tr>{}</tr><tr>{}</tr></thead><tbody><tr>{}</tr></tbody></table></div>",
+            cells("th", "a_long_column_name"),
+            cells("td", "f64"),
+            cells("td", "0.484067"),
+        );
+
+        for html in [pandas, polars] {
+            let mut data = Media::default();
+            data.content.push(MediaType::Html(html));
+            let cell = code_cell(vec![nbformat::v4::Output::ExecuteResult(
+                nbformat::v4::ExecuteResult {
+                    execution_count: ExecutionCount::new(1),
+                    data,
+                    metadata: serde_json::Map::new(),
+                },
+            )]);
+            let languages = Arc::new(LanguageRegistry::test(cx.executor()));
+            // As in a notebook: a list with more below the cell than fits.
+            let window = cx.open_window(size(px(600.), px(400.)), |window, cx| {
+                let language = Task::ready(None).shared();
+                let cell = Cell::load(&cell, &languages, language, None, window, cx);
+                let Cell::Code(cell) = cell else {
+                    panic!("expected a code cell");
+                };
+                CellInList {
+                    cell,
+                    list_state: ListState::new(2, ListAlignment::Top, px(1000.)).measure_all(),
+                }
+            });
+            cx.run_until_parked();
+            let window = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+            let viewport = window.debug_bounds("markdown_table_viewport").unwrap();
+            let table = window.debug_bounds("markdown_table").unwrap();
+            assert!(viewport.right() <= px(600.), "{viewport:?}");
+            assert!(table.size.width > px(1800.), "{table:?}");
+
+            let scroll = |x: f32, y: f32, window: &mut gpui::VisualTestContext| {
+                window.simulate_event(ScrollEvent {
+                    position: viewport.origin + point(px(30.), px(10.)),
+                    delta: ScrollDelta::Pixels(point(px(x), px(y))),
+                    ..Default::default()
+                });
+                window.run_until_parked();
+                window.debug_bounds("markdown_table").unwrap().origin - table.origin
+            };
+            assert_eq!(scroll(-70., 0., window), point(px(-70.), px(0.)));
+            // The notebook moves, and the table with it.
+            assert_eq!(scroll(0., -20., window), point(px(-70.), px(-20.)));
+        }
+    }
+
     #[gpui::test]
     async fn test_execute_result_keeps_its_output_type(cx: &mut TestAppContext) {
         init_test(cx);
