@@ -2524,6 +2524,18 @@ impl Terminal {
         f(renderable_cells(&term))
     }
 
+    // SUZURI: reads lines that have scrolled off the screen, for notebook outputs.
+    /// Like `with_renderable_cells`, but from `line` to the end of the screen. Lines in the
+    /// scrollback are negative.
+    pub fn with_cells_from_line<R>(
+        &self,
+        line: i32,
+        f: impl for<'a> FnOnce(RenderableCells<'a>) -> R,
+    ) -> R {
+        let term = self.term.lock_unfair();
+        f(crate::alacritty::cells_from_line(&term, line))
+    }
+
     pub fn get_content(&self) -> String {
         let term = self.term.lock_unfair();
         content_text(&term)

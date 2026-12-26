@@ -56,6 +56,9 @@ mod html;
 // SUZURI: interactive outputs, shown in a web view.
 mod web;
 
+// SUZURI: scrolls long outputs.
+pub mod output_scroll;
+
 pub mod plain;
 use plain::TerminalOutput;
 

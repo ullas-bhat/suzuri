@@ -25,6 +25,7 @@ use ui::{IntoElement, prelude::*};
 use util::paths::PathStyle;
 
 use crate::outputs::OutputContent;
+use crate::outputs::output_scroll::{self, OutputScroll};
 use crate::repl_settings::ReplSettings;
 
 /// The `TerminalOutput` struct handles the parsing and rendering of text input,
@@ -43,6 +44,8 @@ use crate::repl_settings::ReplSettings;
 pub struct TerminalOutput {
     full_buffer: Option<Entity<Buffer>>,
     terminal: Entity<Terminal>,
+    // SUZURI: set in notebooks. See `scroll_when_long`.
+    scroll: Option<OutputScroll>,
 }
 
 /// Returns the default text style for the terminal output.
@@ -148,6 +151,7 @@ impl TerminalOutput {
         Self {
             terminal: cx.new(|cx| terminal_builder.subscribe(cx)),
             full_buffer: None,
+            scroll: None,
         }
     }
 
@@ -206,6 +210,31 @@ impl TerminalOutput {
                 buffer.edit([(buffer.len()..buffer.len(), text)], None, cx);
             });
         }
+    }
+
+    // SUZURI: notebooks show every line of a long output, in a box that scrolls.
+    pub fn scroll_when_long(&mut self) {
+        self.scroll.get_or_insert_default();
+    }
+
+    #[cfg(test)]
+    pub fn scroll_offset(&self) -> gpui::Point<Pixels> {
+        self.scroll.as_ref().unwrap().offset()
+    }
+
+    #[cfg(test)]
+    pub fn first_kept_line(&self, cx: &App) -> String {
+        let terminal = self.terminal.read(cx);
+        let history_lines = terminal.total_lines() - terminal.viewport_lines();
+        terminal
+            .with_cells_from_line(-(history_lines as i32), |cells| {
+                let mut cells = cells.peekable();
+                let line = cells.peek().unwrap().point.line;
+                let line = cells.take_while(|cell| cell.point.line == line);
+                line.map(|cell| cell.character()).collect::<String>()
+            })
+            .trim_end()
+            .to_string()
     }
 
     pub fn full_text(&self, cx: &App) -> String {
@@ -386,6 +415,26 @@ impl Render for TerminalOutput {
             .advance(font_id, font_pixels, 'w')
             .map(|advance| advance.width)
             .unwrap_or(Pixels::ZERO);
+
+        // SUZURI: begin. More lines than the terminal's screen holds: draw them all.
+        if let Some(scroll) = self.scroll.clone() {
+            let (total_lines, viewport_lines) =
+                terminal.read_with(cx, |it, _| (it.total_lines(), it.viewport_lines()));
+            let history_lines = total_lines.saturating_sub(viewport_lines);
+            if history_lines > 0 {
+                let lines = output_scroll::all_lines(
+                    terminal,
+                    history_lines,
+                    num_lines as usize,
+                    cell_width,
+                    text_line_height,
+                    window,
+                    cx,
+                );
+                return scroll.wrap("text-output-scroll", true, lines, window, cx);
+            }
+        }
+        // SUZURI: end
 
         canvas(
             // prepaint

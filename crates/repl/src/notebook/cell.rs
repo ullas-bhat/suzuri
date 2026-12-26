@@ -19,7 +19,9 @@ use zed_actions::notebook::InterruptKernel;
 
 use crate::{
     notebook::{CODE_BLOCK_INSET, GUTTER_WIDTH},
-    outputs::{Output, plain, plain::TerminalOutput, user_error::ErrorView},
+    outputs::{
+        Output, output_scroll::OutputScrolls, plain, plain::TerminalOutput, user_error::ErrorView,
+    },
     repl_settings::ReplSettings,
 };
 // SUZURI: see `cell_groups`.
@@ -779,6 +781,8 @@ pub struct CodeCell {
     is_executing: bool,
     // SUZURI: the run groups the file has for this cell, to tell when they are unsaved.
     saved_run_groups: RunGroups,
+    // SUZURI: where each long output is scrolled to.
+    output_scrolls: OutputScrolls,
 }
 
 impl EventEmitter<CellEvent> for CodeCell {}
@@ -861,6 +865,7 @@ impl CodeCell {
         Self {
             // SUZURI: set before `metadata` moves into the cell.
             saved_run_groups: RunGroups::of(&metadata),
+            output_scrolls: OutputScrolls::default(),
             id,
             metadata,
             execution_count,
@@ -963,6 +968,7 @@ impl CodeCell {
 
     pub fn clear_outputs(&mut self) {
         self.outputs.clear();
+        self.output_scrolls.clear();
         self.execution_duration = None;
     }
 
@@ -1431,8 +1437,15 @@ impl Render for CodeCell {
                                                 .when_some(output_max_height, |div, max_height| {
                                                     div.max_h(max_height).overflow_y_scroll()
                                                 })
+                                                // SUZURI: long outputs scroll.
                                                 .children(self.outputs.iter().map(|output| {
-                                                    div().children(output.view.content(window, cx))
+                                                    div().children(
+                                                        self.output_scrolls.render_output(
+                                                            &output.view,
+                                                            window,
+                                                            cx,
+                                                        ),
+                                                    )
                                                 })),
                                         ),
                                 ),
@@ -1636,6 +1649,105 @@ mod tests {
 
     /// An `execute_result` used to be rewritten as `display_data`, losing its
     /// `execution_count`, because the saved form was re-derived from the view.
+    // SUZURI: see `outputs/output_scroll.rs`.
+    #[gpui::test]
+    async fn suzuri_long_outputs_scroll_inside_the_notebook(cx: &mut TestAppContext) {
+        use gpui::{ListAlignment, ListState, ScrollDelta, ScrollEvent, list, point, size};
+
+        struct CellInList {
+            cell: Entity<CodeCell>,
+            list_state: ListState,
+        }
+
+        impl Render for CellInList {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let cell = self.cell.clone();
+                list(self.list_state.clone(), move |index, _, _| match index {
+                    0 => cell.clone().into_any_element(),
+                    _ => div().h(px(3000.)).into_any_element(),
+                })
+                .size_full()
+            }
+        }
+
+        init_test(cx);
+        let error = |line_count: usize| {
+            nbformat::v4::Output::Error(nbformat::v4::ErrorOutput {
+                ename: "ValueError".into(),
+                evalue: "wrong".into(),
+                traceback: (0..line_count).map(|line| format!("line {line}")).collect(),
+            })
+        };
+        let max_lines = cx.update(|cx| ReplSettings::get_global(cx).max_lines);
+
+        for (line_count, scrolls) in [(max_lines, false), (200, true)] {
+            let languages = Arc::new(LanguageRegistry::test(cx.executor()));
+            let window = cx.open_window(size(px(600.), px(1500.)), |window, cx| {
+                let language = Task::ready(None).shared();
+                let cell = code_cell(vec![error(line_count)]);
+                let Cell::Code(cell) = Cell::load(&cell, &languages, language, None, window, cx)
+                else {
+                    panic!("expected a code cell");
+                };
+                CellInList {
+                    cell,
+                    list_state: ListState::new(2, ListAlignment::Top, px(1000.)).measure_all(),
+                }
+            });
+            cx.run_until_parked();
+            let list_state = window
+                .read_with(cx, |view, _| view.list_state.clone())
+                .unwrap();
+            let traceback = window
+                .read_with(cx, |view, cx| match &view.cell.read(cx).outputs[0].view {
+                    Output::ErrorOutput(error) => error.traceback.clone(),
+                    _ => panic!("expected an error"),
+                })
+                .unwrap();
+            let window = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+
+            let output = window.debug_bounds("output_scroll");
+            assert_eq!(output.is_some(), scrolls, "{line_count} lines");
+            let Some(output) = output else { continue };
+            assert!(output.size.height < px(1500.), "{output:?}");
+
+            // Every line can be reached, not only those on the terminal's screen.
+            let first_line =
+                traceback.read_with(window, |traceback, cx| traceback.first_kept_line(cx));
+            assert_eq!(first_line, "line 0");
+
+            let scroll = |y: f32, window: &mut gpui::VisualTestContext| {
+                window.simulate_event(ScrollEvent {
+                    position: output.origin + point(px(30.), px(10.)),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(y))),
+                    ..Default::default()
+                });
+                window.run_until_parked();
+                let output = traceback.read_with(window, |it, _| it.scroll_offset().y);
+                let notebook = list_state.scroll_px_offset_for_scrollbar().y;
+                (output, notebook)
+            };
+            // It starts at the end, and a scroll up moves only the output.
+            let (end, _) = scroll(0., window);
+            assert!(end < px(-1000.), "{end:?}");
+            assert_eq!(scroll(60., window), (end + px(60.), px(0.)));
+            // Down again to the end, and from there the notebook moves.
+            assert_eq!(scroll(-100., window), (end, px(0.)));
+            assert_eq!(scroll(-40., window), (end, px(-40.)));
+            assert_eq!(scroll(40., window).1, px(-40.));
+
+            // New lines leave it where the user put it, but are followed at the end.
+            let (away, _) = scroll(100., window);
+            traceback.update(window, |it, cx| it.append_text("\nmore\nlines", cx));
+            assert_eq!(scroll(0., window).0, away);
+            scroll(-1000., window);
+            traceback.update(window, |it, cx| it.append_text("\nmore\nlines", cx));
+            window.run_until_parked();
+            let (followed, _) = scroll(0., window);
+            assert!(followed < end, "{followed:?}");
+        }
+    }
+
     #[gpui::test]
     async fn test_execute_result_keeps_its_output_type(cx: &mut TestAppContext) {
         init_test(cx);
