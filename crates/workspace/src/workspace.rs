@@ -2332,11 +2332,34 @@ impl Workspace {
                 }
             }
 
-            let serialized_workspace = db.workspace_for_roots(paths_to_open.as_slice());
+            // SUZURI: begin. `suzuri folder folder/file` opens the folder's own session and
+            // then the file. The file is no root of the workspace, so looking the session up
+            // with it found nothing, and the new workspace then replaced the folder's saved
+            // one, deleting its unsaved edits.
+            let mut serialized_workspace = db.workspace_for_roots(paths_to_open.as_slice());
+            let mut files_in_folders = Vec::new();
+            if serialized_workspace.is_none() {
+                let mut roots = Vec::new();
+                for path in &paths_to_open {
+                    let is_in_folder = paths_to_open
+                        .iter()
+                        .any(|other| other != path && path.starts_with(other));
+                    if is_in_folder && app_state.fs.is_file(path).await {
+                        files_in_folders.push(path.clone());
+                    } else {
+                        roots.push(path.clone());
+                    }
+                }
+                if !files_in_folders.is_empty() {
+                    serialized_workspace = db.workspace_for_roots(roots.as_slice());
+                }
+            }
 
             if let Some(paths) = serialized_workspace.as_ref().map(|ws| &ws.paths) {
                 paths_to_open = paths.ordered_paths().cloned().collect();
+                paths_to_open.extend(files_in_folders);
             }
+            // SUZURI: end
 
             // Get project paths for all of the abs_paths
             let mut project_paths: Vec<(PathBuf, Option<ProjectPath>)> =

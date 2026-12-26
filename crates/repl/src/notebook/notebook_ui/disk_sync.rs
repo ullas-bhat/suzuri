@@ -19,6 +19,10 @@ pub(super) struct SyncedContents {
     kernel_name: Option<String>,
     /// Whether cells were run or cleared since.
     pub(super) outputs_changed: bool,
+    /// Whether the file changed between the app closing and restoring this notebook's
+    /// unsaved cells, which therefore come from an older version of it. See
+    /// `session_restore`.
+    pub(super) file_changed_while_closed: bool,
 }
 
 struct SyncedCell {
@@ -33,6 +37,7 @@ impl SyncedContents {
             version: item.synced_version.clone(),
             kernel_name: kernel_name(&item.notebook),
             outputs_changed: false,
+            file_changed_while_closed: false,
             cells: item
                 .notebook
                 .cells
@@ -46,12 +51,12 @@ impl SyncedContents {
     }
 }
 
-fn kernel_name(notebook: &nbformat::v4::Notebook) -> Option<String> {
+pub(super) fn kernel_name(notebook: &nbformat::v4::Notebook) -> Option<String> {
     let kernelspec = notebook.metadata.kernelspec.as_ref()?;
     Some(kernelspec.name.clone())
 }
 
-fn contents_without_id(cell: &nbformat::v4::Cell) -> serde_json::Value {
+pub(super) fn contents_without_id(cell: &nbformat::v4::Cell) -> serde_json::Value {
     let mut contents = serde_json::to_value(cell).log_err().unwrap_or_default();
     if let Some(contents) = contents.as_object_mut() {
         contents.remove("id");
@@ -115,13 +120,17 @@ impl NotebookEditor {
     /// Whether the file holds something other than what these cells came from.
     pub(super) fn is_out_of_sync(&self, cx: &App) -> bool {
         let buffer = self.notebook_item.read(cx).buffer.read(cx);
-        buffer.has_conflict() || buffer.has_edits_since(&self.synced_contents.version)
+        self.synced_contents.file_changed_while_closed
+            || buffer.has_conflict()
+            || buffer.has_edits_since(&self.synced_contents.version)
     }
 
     pub(super) fn outputs_changed(&mut self, cx: &mut Context<Self>) {
         if !std::mem::replace(&mut self.synced_contents.outputs_changed, true) {
             cx.emit(());
         }
+        // A cell can run in a tab that is not drawn.
+        self.schedule_session_save(cx);
     }
 
     /// Whether running the notebook produced something the file lacks: outputs, or
@@ -245,6 +254,7 @@ impl NotebookEditor {
             cells: synced_cells,
             kernel_name: kernel_name(&notebook),
             outputs_changed: self.synced_contents.outputs_changed,
+            file_changed_while_closed: false,
         };
 
         let index_of = |id: Option<CellId>| {

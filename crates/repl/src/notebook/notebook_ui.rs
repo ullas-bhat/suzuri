@@ -42,6 +42,8 @@ mod heading_outline;
 mod web_outputs;
 // SUZURI: the commands behind Jupyter's classic command-mode keys.
 mod cell_commands;
+// SUZURI: open notebooks and their unsaved changes come back on the next start.
+mod session_restore;
 
 // SUZURI: groups of cells that run together.
 pub(super) mod cell_groups;
@@ -94,6 +96,8 @@ pub(crate) const CONTROL_SIZE: f32 = 20.0;
 const NOTEBOOK_EXTENSION: &str = "ipynb";
 
 pub fn init(cx: &mut App) {
+    // SUZURI: see `session_restore`.
+    session_restore::init(cx);
     if cx.has_flag::<NotebookFeatureFlag>() || std::env::var("LOCAL_NOTEBOOK_DEV").is_ok() {
         workspace::register_project_item::<NotebookEditor>(cx);
     }
@@ -141,6 +145,8 @@ pub struct NotebookEditor {
     heading_outline: Entity<heading_outline::NotebookOutline>,
     // For the outline panel, which cannot read the headings from an editor.
     item_outline: Entity<outline::ItemOutline>,
+    // See `session_restore`.
+    session: session_restore::SessionState,
     // SUZURI: end
 }
 
@@ -294,9 +300,11 @@ impl NotebookEditor {
             sections: Default::default(),
             heading_outline,
             item_outline,
+            session: Default::default(),
         };
         editor.watch_buffer(window, cx);
         editor.init_language_server(cx);
+        editor.save_session_on_deactivation(window, cx);
         // SUZURI: end
         editor.launch_default_kernel(window, cx);
         editor.refresh_language(cx);
@@ -1866,6 +1874,8 @@ impl Render for NotebookEditor {
         // SUZURI: before the list below asks which cells are hidden, and after the mode is
         // settled, because a hidden cell opens when it is being edited.
         self.sync_sections(cx);
+        // SUZURI: see `session_restore`.
+        self.schedule_session_save(cx);
 
         let mut key_context = KeyContext::new_with_defaults(cx.platform_info().os);
         key_context.add("NotebookEditor");
