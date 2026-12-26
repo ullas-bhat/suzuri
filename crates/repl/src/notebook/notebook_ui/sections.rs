@@ -6,7 +6,8 @@
 //!
 //! Collapsing only changes what is drawn. `cell_order` and `cell_map` never change, so
 //! saving, running and undo treat a hidden cell like any other. Which sections are
-//! collapsed is kept for as long as the notebook is open and is not written to the file.
+//! collapsed is kept for as long as the notebook is open, and restored with its tab by
+//! `session_restore`, but is not written to the file.
 //!
 //! One rule keeps the rest simple: the selected cell is never hidden. When something
 //! selects a hidden cell (undo, a new cell, a jump from the outline), the sections
@@ -20,7 +21,7 @@ use super::*;
 use collections::HashSet;
 use gpui::EntityId;
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
 
 /// Actions live here instead of in `zed_actions` to keep that shared file unchanged.
 actions!(
@@ -72,7 +73,8 @@ pub(super) struct Sections {
     parsed: HashMap<CellId, ParsedCell>,
     /// The order `headings` was built for.
     cell_order: Vec<CellId>,
-    headings: Vec<Heading>,
+    /// Shared with the outline, which takes them each time it is drawn.
+    headings: Rc<[Heading]>,
     /// Each heading cell's section, by cell index. A cell with several headings has one
     /// section, that of its highest heading, as in VS Code.
     cell_sections: HashMap<usize, Range<usize>>,
@@ -87,8 +89,15 @@ pub(super) struct Sections {
 }
 
 impl Sections {
-    pub(super) fn headings(&self) -> &[Heading] {
+    pub(super) fn headings(&self) -> &Rc<[Heading]> {
         &self.headings
+    }
+
+    /// The position in `headings` of the one the cell is under.
+    pub(super) fn heading_of_cell(&self, cell_index: usize) -> Option<usize> {
+        self.headings
+            .iter()
+            .rposition(|heading| heading.section.contains(&cell_index))
     }
 
     /// The collapsed sections and the folded cells, by position. See `session_restore`.
@@ -167,7 +176,7 @@ impl Sections {
                 enclosing_levels.push(heading.level);
             }
         }
-        self.headings = headings;
+        self.headings = headings.into();
         self.cell_sections = cell_sections;
         self.cell_order = cell_order.to_vec();
     }
@@ -456,19 +465,31 @@ impl NotebookEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        for cell_id in self.section_code_cells(section) {
+        let cell_ids = self
+            .section_code_cells(section)
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        for cell_id in cell_ids {
             self.execute_cell(cell_id, window, cx);
         }
     }
 
-    pub(super) fn section_code_cells(&self, section: Range<usize>) -> Vec<CellId> {
+    fn section_code_cells(
+        &self,
+        section: Range<usize>,
+    ) -> impl Iterator<Item = (&CellId, &Entity<super::super::CodeCell>)> {
         self.cell_order
             .iter()
             .skip(section.start)
             .take(section.len())
-            .filter(|id| matches!(self.cell_map.get(*id), Some(Cell::Code(_))))
-            .cloned()
-            .collect()
+            .filter_map(|id| match self.cell_map.get(id)? {
+                Cell::Code(cell) => Some((id, cell)),
+                Cell::Markdown(_) | Cell::Raw(_) => None,
+            })
+    }
+
+    pub(super) fn section_has_code(&self, section: Range<usize>) -> bool {
+        self.section_code_cells(section).next().is_some()
     }
 
     /// Moves the selected cell past its visible neighbour when either of them is a
@@ -757,7 +778,7 @@ impl NotebookEditor {
             return cell;
         };
         let collapsed = self.sections.is_collapsed(index);
-        let has_code = !self.section_code_cells(section.clone()).is_empty();
+        let has_code = self.section_has_code(section.clone());
         let group = SharedString::from(format!("notebook-section-{index}"));
         let top = Self::controls_top(index, cx);
         // The color behind the gutter: the notebook's background, under the selection's
@@ -857,12 +878,10 @@ impl NotebookEditor {
         // Without this, an error in a collapsed section would go unnoticed.
         let mut is_running = false;
         let mut has_error = false;
-        for id in self.section_code_cells(section.clone()) {
-            if let Some(Cell::Code(cell)) = self.cell_map.get(&id) {
-                let cell = cell.read(cx);
-                is_running |= cell.is_executing();
-                has_error |= cell.has_error();
-            }
+        for (_, cell) in self.section_code_cells(section.clone()) {
+            let cell = cell.read(cx);
+            is_running |= cell.is_executing();
+            has_error |= cell.has_error();
         }
 
         h_flex()

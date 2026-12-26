@@ -302,10 +302,12 @@ impl NotebookEditor {
 
 #[cfg(test)]
 mod tests {
+    use super::super::cell_commands::tests::{
+        COMMAND_MODE, EDITING_A_CELL, KERNEL_PICKER, default_actions,
+    };
     use super::super::disk_sync::tests::{notebook_json, open_notebook, state};
     use super::*;
-    use gpui::{KeyContext, Keymap, Keystroke, TestAppContext, VisualTestContext};
-    use settings::KeymapFile;
+    use gpui::{TestAppContext, VisualTestContext};
 
     fn metadata(json: serde_json::Value) -> CellMetadata {
         serde_json::from_value(json).unwrap()
@@ -454,43 +456,6 @@ mod tests {
         assert_eq!(sources_in_group(&reopened, RunGroup::Two, cx), ["two"]);
         assert_eq!(state(&reopened, cx), (false, false));
     }
-
-    /// The action that each platform's default keymap runs for `keys`, given what has
-    /// the focus. Loading the real files also catches a misspelled action name.
-    fn default_actions(
-        keys: &'static str,
-        contexts: &[&str],
-        cx: &App,
-    ) -> Vec<Option<&'static str>> {
-        let input = keys
-            .split(' ')
-            .map(|key| Keystroke::parse(key).unwrap())
-            .collect::<Vec<_>>();
-        let contexts = contexts
-            .iter()
-            .map(|context| KeyContext::parse(context).unwrap())
-            .collect::<Vec<_>>();
-        ["macos", "linux", "windows"]
-            .into_iter()
-            .map(|platform| {
-                let path = format!("keymaps/default-{platform}.json");
-                // Partial, because this crate does not link every action in the files.
-                let bindings = KeymapFile::load_asset_allow_partial_failure(&path, cx).unwrap();
-                let (bindings, _) = Keymap::new(bindings).bindings_for_input(&input, &contexts);
-                bindings.first().map(|binding| binding.action().name())
-            })
-            .collect()
-    }
-
-    const COMMAND_MODE: &[&str] = &["Workspace", "NotebookEditor notebook_mode=command"];
-    const EDITING_A_CELL: &[&str] = &["Workspace", "NotebookEditor notebook_mode=edit", "Editor"];
-    /// The kernel picker can be open while the notebook is in command mode.
-    const KERNEL_PICKER: &[&str] = &[
-        "Workspace",
-        "NotebookEditor notebook_mode=command",
-        "Picker",
-        "Editor",
-    ];
 
     #[gpui::test]
     fn test_default_keys_apply_only_in_command_mode(cx: &mut TestAppContext) {

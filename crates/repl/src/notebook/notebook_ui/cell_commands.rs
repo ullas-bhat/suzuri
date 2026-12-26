@@ -236,7 +236,7 @@ impl NotebookEditor {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::cell_history::HistoryDirection;
     use super::super::disk_sync::tests::{edit_cell, notebook_json, open_notebook, sources, state};
     use super::*;
@@ -399,7 +399,7 @@ mod tests {
 
     /// The action that each platform's default keymap runs for `keys`, given what has
     /// the focus. Loading the real files also catches a misspelled action name.
-    fn default_actions(
+    pub(in crate::notebook::notebook_ui) fn default_actions(
         keys: &'static str,
         contexts: &[&str],
         cx: &App,
@@ -424,10 +424,12 @@ mod tests {
             .collect()
     }
 
-    const COMMAND_MODE: &[&str] = &["Workspace", "NotebookEditor notebook_mode=command"];
-    const EDITING_A_CELL: &[&str] = &["Workspace", "NotebookEditor notebook_mode=edit", "Editor"];
+    pub(in crate::notebook::notebook_ui) const COMMAND_MODE: &[&str] =
+        &["Workspace", "NotebookEditor notebook_mode=command"];
+    pub(in crate::notebook::notebook_ui) const EDITING_A_CELL: &[&str] =
+        &["Workspace", "NotebookEditor notebook_mode=edit", "Editor"];
     /// The kernel picker can be open while the notebook is in command mode.
-    const KERNEL_PICKER: &[&str] = &[
+    pub(in crate::notebook::notebook_ui) const KERNEL_PICKER: &[&str] = &[
         "Workspace",
         "NotebookEditor notebook_mode=command",
         "Picker",

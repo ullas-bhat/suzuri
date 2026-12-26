@@ -27,13 +27,6 @@ impl NotebookEditor {
 
     fn web_output_context(&self, cx: &mut Context<Self>) -> OutputContext {
         let is_local = self.project.read(cx).is_local();
-        let python = match &self.kernel_specification {
-            Some(KernelSpecification::PythonEnv(environment)) => Some(environment.path.clone()),
-            Some(KernelSpecification::Jupyter(kernel)) => {
-                kernel.kernelspec.argv.first().map(PathBuf::from)
-            }
-            _ => None,
-        };
         let worktree_store = self.project.read(cx).worktree_store();
         let trusted = TrustedWorktrees::try_get_global(cx).is_none_or(|trusted_worktrees| {
             trusted_worktrees.update(cx, |trusted_worktrees, cx| {
@@ -42,7 +35,7 @@ impl NotebookEditor {
         });
         OutputContext {
             directory: is_local.then(|| self.kernel_working_directory(cx)),
-            python: python.filter(|_| is_local),
+            python: self.kernel_python().filter(|_| is_local),
             trusted,
         }
     }

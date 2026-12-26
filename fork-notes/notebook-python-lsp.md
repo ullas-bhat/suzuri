@@ -48,6 +48,9 @@ cell's editor gets a provider that translates requests and answers this way.
 - **The hidden document's file has a made-up entry id.** Without one, the project cannot
   find the open document by its path, and tries to load a file that does not exist when a
   definition is in another cell.
+- **Each cell's translated text is kept, with the version of the cell it came from.** Every
+  request brings the document up to date first, and this lets it skip unchanged cells. Code
+  that changes which cells are in the document, or their order, must set `cells_changed`.
 - **The hidden document is read-only.** This stops it counting as an unsaved file.
 - **Problems reported for the hidden document are cleared as they arrive.** Otherwise the
   project's problem list shows a file that does not exist.

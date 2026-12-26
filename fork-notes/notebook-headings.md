@@ -52,7 +52,8 @@ Hooks in existing files, all marked `SUZURI:`:
 
 ## Limits
 
-- Collapsed sections and hidden cells are remembered only while the notebook is open.
+- Collapsed sections and hidden cells are not saved in the notebook file. They come back
+  with the tab after a restart (`notebook-session-restore.md`), but not after closing it.
 - Deleting a collapsed heading deletes only the heading. Its cells stay.
 - A cell with several headings collapses as one, by its highest heading. The outline
   lists each of them, and choosing one goes to the top of the cell.

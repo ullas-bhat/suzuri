@@ -1578,7 +1578,7 @@ mod tests {
 
     use collections::HashSet;
     use futures::FutureExt as _;
-    use gpui::TestAppContext;
+    use gpui::{ListAlignment, ListState, TestAppContext, list};
     use indoc::indoc;
     use jupyter_protocol::{ExecutionCount, Media, MediaType};
     use language::LanguageConfig;
@@ -1672,28 +1672,48 @@ mod tests {
         );
     }
 
-    /// An `execute_result` used to be rewritten as `display_data`, losing its
-    /// `execution_count`, because the saved form was re-derived from the view.
+    // SUZURI: begin. A cell as a notebook shows it: in a list with more below it than fits.
+    struct CellInList {
+        cell: Entity<CodeCell>,
+        list_state: ListState,
+    }
+
+    impl Render for CellInList {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let cell = self.cell.clone();
+            list(self.list_state.clone(), move |index, _, _| match index {
+                0 => cell.clone().into_any_element(),
+                _ => div().h(px(3000.)).into_any_element(),
+            })
+            .size_full()
+        }
+    }
+
+    fn open_cell_in_list(
+        cell: &nbformat::v4::Cell,
+        window_size: gpui::Size<gpui::Pixels>,
+        cx: &mut TestAppContext,
+    ) -> gpui::WindowHandle<CellInList> {
+        let languages = Arc::new(LanguageRegistry::test(cx.executor()));
+        let window = cx.open_window(window_size, |window, cx| {
+            let language = Task::ready(None).shared();
+            let Cell::Code(cell) = Cell::load(cell, &languages, language, None, window, cx) else {
+                panic!("expected a code cell");
+            };
+            CellInList {
+                cell,
+                list_state: ListState::new(2, ListAlignment::Top, px(1000.)).measure_all(),
+            }
+        });
+        cx.run_until_parked();
+        window
+    }
+    // SUZURI: end
+
     // SUZURI: see `outputs/output_scroll.rs`.
     #[gpui::test]
     async fn suzuri_long_outputs_scroll_inside_the_notebook(cx: &mut TestAppContext) {
-        use gpui::{ListAlignment, ListState, ScrollDelta, ScrollEvent, list, point, size};
-
-        struct CellInList {
-            cell: Entity<CodeCell>,
-            list_state: ListState,
-        }
-
-        impl Render for CellInList {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                let cell = self.cell.clone();
-                list(self.list_state.clone(), move |index, _, _| match index {
-                    0 => cell.clone().into_any_element(),
-                    _ => div().h(px(3000.)).into_any_element(),
-                })
-                .size_full()
-            }
-        }
+        use gpui::{ScrollDelta, ScrollEvent, point, size};
 
         init_test(cx);
         let error = |line_count: usize| {
@@ -1706,20 +1726,8 @@ mod tests {
         let max_lines = cx.update(|cx| ReplSettings::get_global(cx).max_lines);
 
         for (line_count, scrolls) in [(max_lines, false), (200, true)] {
-            let languages = Arc::new(LanguageRegistry::test(cx.executor()));
-            let window = cx.open_window(size(px(600.), px(1500.)), |window, cx| {
-                let language = Task::ready(None).shared();
-                let cell = code_cell(vec![error(line_count)]);
-                let Cell::Code(cell) = Cell::load(&cell, &languages, language, None, window, cx)
-                else {
-                    panic!("expected a code cell");
-                };
-                CellInList {
-                    cell,
-                    list_state: ListState::new(2, ListAlignment::Top, px(1000.)).measure_all(),
-                }
-            });
-            cx.run_until_parked();
+            let cell = code_cell(vec![error(line_count)]);
+            let window = open_cell_in_list(&cell, size(px(600.), px(1500.)), cx);
             let list_state = window
                 .read_with(cx, |view, _| view.list_state.clone())
                 .unwrap();
@@ -1776,23 +1784,7 @@ mod tests {
     // SUZURI: see `MarkdownStyle::table_max_column_width`.
     #[gpui::test]
     async fn suzuri_wide_dataframes_scroll_sideways_in_a_cell(cx: &mut TestAppContext) {
-        use gpui::{ListAlignment, ListState, ScrollDelta, ScrollEvent, list, point, size};
-
-        struct CellInList {
-            cell: Entity<CodeCell>,
-            list_state: ListState,
-        }
-
-        impl Render for CellInList {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                let cell = self.cell.clone();
-                list(self.list_state.clone(), move |index, _, _| match index {
-                    0 => cell.clone().into_any_element(),
-                    _ => div().h(px(2000.)).into_any_element(),
-                })
-                .size_full()
-            }
-        }
+        use gpui::{ScrollDelta, ScrollEvent, point, size};
 
         init_test(cx);
         let cells = |tag: &str, text: &str| format!("<{tag}>{text}</{tag}>").repeat(30);
@@ -1822,20 +1814,7 @@ mod tests {
                     metadata: serde_json::Map::new(),
                 },
             )]);
-            let languages = Arc::new(LanguageRegistry::test(cx.executor()));
-            // As in a notebook: a list with more below the cell than fits.
-            let window = cx.open_window(size(px(600.), px(400.)), |window, cx| {
-                let language = Task::ready(None).shared();
-                let cell = Cell::load(&cell, &languages, language, None, window, cx);
-                let Cell::Code(cell) = cell else {
-                    panic!("expected a code cell");
-                };
-                CellInList {
-                    cell,
-                    list_state: ListState::new(2, ListAlignment::Top, px(1000.)).measure_all(),
-                }
-            });
-            cx.run_until_parked();
+            let window = open_cell_in_list(&cell, size(px(600.), px(400.)), cx);
             let window = &mut gpui::VisualTestContext::from_window(window.into(), cx);
             let viewport = window.debug_bounds("markdown_table_viewport").unwrap();
             let table = window.debug_bounds("markdown_table").unwrap();
@@ -1857,6 +1836,8 @@ mod tests {
         }
     }
 
+    /// An `execute_result` used to be rewritten as `display_data`, losing its
+    /// `execution_count`, because the saved form was re-derived from the view.
     #[gpui::test]
     async fn test_execute_result_keeps_its_output_type(cx: &mut TestAppContext) {
         init_test(cx);

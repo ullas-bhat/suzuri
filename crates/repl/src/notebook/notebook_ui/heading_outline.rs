@@ -38,25 +38,26 @@ impl NotebookOutline {
         }
     }
 
-    fn headings(&self, cx: &App) -> Vec<Heading> {
+    fn headings(&self, cx: &App) -> Rc<[Heading]> {
         self.notebook
             .upgrade()
-            .map(|notebook| notebook.read(cx).sections.headings().to_vec())
+            .map(|notebook| notebook.read(cx).sections.headings().clone())
             .unwrap_or_default()
     }
 
     /// The heading the notebook's selected cell is under.
-    fn current_row(&self, headings: &[Heading], cx: &App) -> Option<usize> {
-        let selected = self.notebook.upgrade()?.read(cx).selected_cell_index;
-        headings
-            .iter()
-            .rposition(|heading| heading.section.contains(&selected))
+    fn current_row(&self, cx: &App) -> Option<usize> {
+        let notebook = self.notebook.upgrade()?;
+        let notebook = notebook.read(cx);
+        notebook
+            .sections
+            .heading_of_cell(notebook.selected_cell_index)
     }
 
     fn selected_row(&self, headings: &[Heading], cx: &App) -> Option<usize> {
         self.keyboard_row
             .filter(|row| *row < headings.len())
-            .or_else(|| self.current_row(headings, cx))
+            .or_else(|| self.current_row(cx))
     }
 
     fn select_next(&mut self, _: &menu::SelectNext, _: &mut Window, cx: &mut Context<Self>) {
@@ -118,12 +119,10 @@ impl NotebookOutline {
     ) -> ListItem {
         let cell_id = heading.cell_id.clone();
         let section = heading.section.clone();
-        let has_code = self.notebook.upgrade().is_some_and(|notebook| {
-            !notebook
-                .read(cx)
-                .section_code_cells(section.clone())
-                .is_empty()
-        });
+        let has_code = self
+            .notebook
+            .upgrade()
+            .is_some_and(|notebook| notebook.read(cx).section_has_code(section.clone()));
         ListItem::new(row)
             .indent_level(heading.depth)
             .indent_step_size(px(12.))
@@ -227,10 +226,10 @@ impl NotebookEditor {
         let Some(workspace) = Workspace::for_window(window, cx) else {
             return;
         };
-        let headings = self.sections.headings().to_vec();
-        let current = headings
-            .iter()
-            .rposition(|heading| heading.section.contains(&self.selected_cell_index))
+        let headings = self.sections.headings().clone();
+        let current = self
+            .sections
+            .heading_of_cell(self.selected_cell_index)
             .unwrap_or(0);
         let notebook = cx.weak_entity();
         // Deferred because opening a modal can read the active item, which is this
@@ -252,7 +251,7 @@ pub(super) struct HeadingPicker {
 impl HeadingPicker {
     fn new(
         notebook: WeakEntity<NotebookEditor>,
-        headings: Vec<Heading>,
+        headings: Rc<[Heading]>,
         current: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -320,7 +319,7 @@ pub(super) struct HeadingPickerDelegate {
     modal: WeakEntity<HeadingPicker>,
     notebook: WeakEntity<NotebookEditor>,
     outline: Arc<Outline<usize>>,
-    headings: Vec<Heading>,
+    headings: Rc<[Heading]>,
     /// The heading the notebook's selection is under, selected until a query is typed.
     current: usize,
     matches: Vec<OutlineSearchEntry>,

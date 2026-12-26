@@ -42,6 +42,8 @@ pub(super) struct CellsDocument {
     notebook: WeakEntity<NotebookEditor>,
     notebook_path: Option<ProjectPath>,
     cells: Vec<DocumentCell>,
+    /// Whether `cells` gained, lost or moved cells since the document was last written.
+    cells_changed: bool,
     document: Option<OpenDocument>,
     /// The interpreter of the notebook's kernel, when it is a local Python one.
     kernel_python: Option<PathBuf>,
@@ -57,6 +59,9 @@ struct DocumentCell {
     /// The first of the document's rows that this cell occupies.
     start_row: u32,
     row_count: u32,
+    /// The cell's lines in the document, and the version of `buffer` they were made from.
+    text: String,
+    text_version: Option<clock::Global>,
     is_python: bool,
     _subscription: Subscription,
 }
@@ -140,6 +145,7 @@ impl NotebookEditor {
             notebook,
             notebook_path: None,
             cells: Vec::new(),
+            cells_changed: false,
             document: None,
             kernel_python: None,
             chosen_environment: None,
@@ -163,17 +169,22 @@ impl NotebookEditor {
             })
             .collect::<Vec<_>>();
         let path = self.notebook_item.read(cx).project_path.clone();
-        let kernel_python = match &self.kernel_specification {
-            Some(KernelSpecification::PythonEnv(spec)) => Some(spec.path.clone()),
-            Some(KernelSpecification::Jupyter(spec)) => {
-                spec.kernelspec.argv.first().map(PathBuf::from)
-            }
-            _ => None,
-        };
+        let kernel_python = self.kernel_python();
         document.update(cx, |document, cx| {
             document.set_cells(path, cells, cx);
             document.set_kernel_python(kernel_python, cx);
         });
+    }
+
+    /// The interpreter of the notebook's kernel, when it is a local Python one.
+    pub(super) fn kernel_python(&self) -> Option<PathBuf> {
+        match &self.kernel_specification {
+            Some(KernelSpecification::PythonEnv(environment)) => Some(environment.path.clone()),
+            Some(KernelSpecification::Jupyter(kernel)) => {
+                kernel.kernelspec.argv.first().map(PathBuf::from)
+            }
+            _ => None,
+        }
     }
 
     /// Goes to where a definition is: a cell of this notebook, or another file.
@@ -302,12 +313,15 @@ impl CellsDocument {
                         buffer,
                         start_row: 0,
                         row_count: 0,
+                        text: String::new(),
+                        text_version: None,
                         is_python: false,
                     }
                 }
             };
             self.cells.push(cell);
         }
+        self.cells_changed = true;
         self.update_text(cx);
     }
 
@@ -421,6 +435,9 @@ impl CellsDocument {
     }
 
     /// Makes the document hold what the cells hold now.
+    ///
+    /// Every request calls this, and highlights are requested whenever the cursor moves,
+    /// so it reads only the cells whose text changed and stops there if there are none.
     fn update_text(&mut self, cx: &mut Context<Self>) {
         let python = self.cells.iter().find_map(|cell| {
             let language = cell.buffer.read(cx).language()?;
@@ -431,15 +448,31 @@ impl CellsDocument {
             return;
         };
 
+        let mut is_current = self.document.is_some() && !self.cells_changed;
+        for cell in &mut self.cells {
+            let buffer = cell.buffer.read(cx);
+            let version = buffer.version();
+            if cell.text_version.as_ref() == Some(&version) {
+                continue;
+            }
+            let CellText { text, is_python } = python_text(&buffer.text());
+            cell.row_count = text.matches('\n').count() as u32 + 1;
+            cell.text = text;
+            cell.is_python = is_python;
+            cell.text_version = Some(version);
+            is_current = false;
+        }
+        if is_current {
+            return;
+        }
+        self.cells_changed = false;
+
         let mut text = String::new();
         let mut row = 0;
         for cell in &mut self.cells {
-            let cell_text = python_text(&cell.buffer.read(cx).text());
-            cell.is_python = cell_text.is_python;
             cell.start_row = row;
-            cell.row_count = cell_text.text.matches('\n').count() as u32 + 1;
             row += cell.row_count;
-            text.push_str(&cell_text.text);
+            text.push_str(&cell.text);
             text.push('\n');
         }
 

@@ -148,7 +148,7 @@ impl NotebookEditor {
         let Some(workspace_id) = self.session.workspace_id else {
             return;
         };
-        if self.has_session_changes(workspace_id, cx) {
+        if self.has_session_changed(self.session_stamp(workspace_id, cx).as_ref()) {
             // The workspace answers this event by calling `serialize`.
             cx.emit(());
         }
@@ -173,11 +173,9 @@ impl NotebookEditor {
         }));
     }
 
-    fn has_session_changes(&self, workspace_id: WorkspaceId, cx: &App) -> bool {
+    fn has_session_changed(&self, stamp: Option<&Stamp>) -> bool {
         self.session.write_failed.load(Ordering::SeqCst)
-            || self
-                .session_stamp(workspace_id, cx)
-                .is_some_and(|stamp| self.session.stored.as_ref() != Some(&stamp))
+            || stamp.is_some_and(|stamp| self.session.stored.as_ref() != Some(stamp))
     }
 
     fn session_stamp(&self, workspace_id: WorkspaceId, cx: &App) -> Option<Stamp> {
@@ -289,12 +287,12 @@ impl NotebookEditor {
                 // conflict instead of a reason to reload.
                 (Some(file_cell), _) => {
                     let mut base = cell.clone();
-                    *source_mut(&mut base) = source(file_cell).to_vec();
+                    *source_mut(&mut base) = file_cell.source().to_vec();
                     outputs_changed |= matches!(cell, nbformat::v4::Cell::Raw { .. })
                         || disk_sync::contents_without_id(&base)
                             != disk_sync::contents_without_id(file_cell);
                     let restored = self.load_cell(&base, window, cx);
-                    set_restored_text(&restored, source(cell).concat(), cx);
+                    set_restored_text(&restored, cell.source().concat(), cx);
                     restored
                 }
                 (None, _) => self.load_cell(cell, window, cx),
@@ -406,14 +404,6 @@ fn cell_stamp(id: &CellId, cell: &Cell, cx: &App) -> CellStamp {
         execution_count,
         run_groups,
         outputs_revision,
-    }
-}
-
-fn source(cell: &nbformat::v4::Cell) -> &[String] {
-    match cell {
-        nbformat::v4::Cell::Markdown { source, .. }
-        | nbformat::v4::Cell::Code { source, .. }
-        | nbformat::v4::Cell::Raw { source, .. } => source,
     }
 }
 
@@ -602,7 +592,8 @@ impl SerializableItem for NotebookEditor {
         }
         let workspace_id = workspace.database_id()?;
         self.session.workspace_id = Some(workspace_id);
-        let changed = self.has_session_changes(workspace_id, cx);
+        let stamp = self.session_stamp(workspace_id, cx);
+        let changed = self.has_session_changed(stamp.as_ref());
         if !changed && !closing {
             return None;
         }
@@ -624,7 +615,7 @@ impl SerializableItem for NotebookEditor {
             }));
         }
 
-        let stamp = self.session_stamp(workspace_id, cx)?;
+        let stamp = stamp?;
         let (unsaved, outputs) = self.take_session_update(&stamp, cx);
         let base_mtime = stamp
             .unsaved
