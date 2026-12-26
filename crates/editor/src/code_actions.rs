@@ -209,7 +209,10 @@ impl Editor {
         let runnable_task_key =
             self.runnable_task_key_for_source(&actions_menu.deployed_from, window, cx);
         let buffer = actions_menu.buffer;
-        let workspace = self.workspace()?;
+        // SUZURI: a notebook's cell is never told its workspace.
+        let workspace = self
+            .workspace()
+            .or_else(|| Workspace::for_window(window, cx))?;
 
         match action {
             CodeActionsItem::Task(task_source_kind, resolved_task) => {

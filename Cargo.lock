@@ -16494,6 +16494,7 @@ dependencies = [
  "feature_flags",
  "file_icons",
  "futures 0.3.34",
+ "fuzzy",
  "gpui",
  "gpui_http_client",
  "html_to_markdown",
