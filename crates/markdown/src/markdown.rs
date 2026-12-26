@@ -3306,13 +3306,7 @@ impl Element for MarkdownElement {
                                 let scroll_handle = self.markdown.update(cx, |markdown, _| {
                                     markdown.table_scroll_handles.entry(id).or_default().clone()
                                 });
-                                let frame = scrolling_table::frame(
-                                    id,
-                                    &scroll_handle,
-                                    theme.clone(),
-                                    window,
-                                    cx,
-                                );
+                                let frame = scrolling_table::frame(id);
                                 let scroller =
                                     scrolling_table::scroller(id, &scroll_handle, viewport);
                                 let grid = div()
@@ -3321,7 +3315,7 @@ impl Element for MarkdownElement {
                                     .grid()
                                     .grid_cols_max_content(column_count as u16)
                                     .border(px(1.5))
-                                    .border_color(colors.border)
+                                    .border_color(scrolling_table::line_color(&theme))
                                     .rounded_sm();
                                 builder.push_div(frame, range, markdown_end);
                                 builder.push_div(scroller, range, markdown_end);
@@ -3374,7 +3368,20 @@ impl Element for MarkdownElement {
                             let is_header = builder.table.in_head;
                             let row_index = builder.table.row_index;
                             let col_index = builder.table.col_index;
-                            let alignment = builder.table.current_cell_alignment();
+                            // SUZURI: begin. A dataframe's column names line up with their
+                            // values, and its lines can be seen in every theme.
+                            let is_dataframe = self.style.table_viewport.is_some();
+                            let alignment = if is_dataframe {
+                                builder.table.alignments.get(col_index).copied()
+                            } else {
+                                builder.table.current_cell_alignment()
+                            };
+                            let line_color = if is_dataframe {
+                                scrolling_table::line_color(&theme)
+                            } else {
+                                colors.border
+                            };
+                            // SUZURI: end
                             let text_align = alignment
                                 .and_then(alignment_to_text_align)
                                 .unwrap_or(self.style.base_text_style.text_align);
@@ -3392,7 +3399,12 @@ impl Element for MarkdownElement {
                                 .h_full()
                                 .when(col_index > 0, |this| this.border_l_1())
                                 .when(row_index > 0, |this| this.border_t_1())
-                                .border_color(colors.border)
+                                // SUZURI: the line under the column names. The header isn't
+                                // counted as a row, so the first row of values is row 0.
+                                .when(is_dataframe && !is_header && row_index == 0, |this| {
+                                    this.border_t_2()
+                                })
+                                .border_color(line_color)
                                 .px(self.style.table_cell_padding.x)
                                 .py(self.style.table_cell_padding.y)
                                 // SUZURI: see the field.
@@ -3549,8 +3561,30 @@ impl Element for MarkdownElement {
                     MarkdownTagEnd::Table => {
                         builder.pop_div();
                         builder.pop_div();
-                        // SUZURI: the frame.
+                        // SUZURI: the frame, which gets its scrollbars now that the table
+                        // is in it.
                         if self.style.table_viewport.is_some() {
+                            let id = range.start;
+                            let scroll_handle = self
+                                .markdown
+                                .read(cx)
+                                .table_scroll_handles
+                                .get(&id)
+                                .cloned();
+                            builder.modify_current_div(|frame| match (frame, scroll_handle) {
+                                (AnyDiv::Stateful(frame), Some(scroll_handle)) => {
+                                    scrolling_table::with_scrollbars(
+                                        frame,
+                                        id,
+                                        &scroll_handle,
+                                        &theme,
+                                        window,
+                                        cx,
+                                    )
+                                    .into()
+                                }
+                                (frame, _) => frame,
+                            });
                             builder.pop_div();
                         }
                         builder.table.end();
@@ -7075,6 +7109,32 @@ mod tests {
         assert!(away < px(-90.), "{away:?}");
         let back = drag(100., 10.);
         assert!(back > px(-5.), "{back:?}");
+
+        narrow.update(|window, cx| {
+            let theme = cx.theme();
+            let quads = window.painted_quads();
+            let line_color = scrolling_table::line_color(theme);
+            // GPUI draws a line as its cell filled with the line's color, clipped to the line.
+            assert!(
+                quads.iter().any(|quad| {
+                    quad.background == line_color.into()
+                        && quad.content_mask.bounds.size.height.as_f32()
+                            == 2. * window.scale_factor()
+                }),
+                "there is a thicker line under the column names"
+            );
+            // The quads are in the order they are drawn in.
+            let is_scrollbar = |quad: &gpui::Quad| {
+                quad.bounds.size.width.min(quad.bounds.size.height).as_f32()
+                    == 6. * window.scale_factor()
+            };
+            let first_scrollbar = quads.iter().position(is_scrollbar);
+            let last_row = quads.iter().rposition(|quad| !is_scrollbar(quad));
+            assert!(
+                first_scrollbar.is_some() && first_scrollbar > last_row,
+                "the scrollbars are drawn over the shaded rows"
+            );
+        });
     }
 
     #[gpui::test]
