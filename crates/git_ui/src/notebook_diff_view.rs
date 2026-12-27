@@ -698,7 +698,7 @@ impl NotebookDiffView {
                     (section.buffer.read(cx).remote_id(), status)
                 })
                 .collect();
-            editor.rhs_editor().update(cx, |editor, cx| {
+            editor.rhs_editor().update(cx, |editor, _| {
                 if let Some(addon) = editor.addon_mut::<SectionStatusAddon>() {
                     addon.0 = statuses;
                 }
