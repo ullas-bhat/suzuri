@@ -39,6 +39,7 @@ text.workspace = true
 theme.workspace = true
 theme_settings.workspace = true
 tree-sitter.workspace = true
+tree-sitter-md.workspace = true
 ui.workspace = true
 urlencoding.workspace = true
 util.workspace = true
@@ -58,7 +59,6 @@ settings = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 theme = { workspace = true, features = ["test-support"] }
 theme_settings.workspace = true
-tree-sitter-md.workspace = true
 util = { workspace = true, features = ["test-support"] }
 workspace = { workspace = true, features = ["test-support"] }
 zlog.workspace = true

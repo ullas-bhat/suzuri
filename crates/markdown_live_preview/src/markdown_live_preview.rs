@@ -8838,6 +8838,20 @@ fn extract_markers(editor: &Editor, cx: &App) -> Option<MarkerSet> {
             _ => {}
         }
     }
+    // The trees outlive the roots borrowed from them.
+    let unterminated_heading_trees = if block_roots.iter().any(|root| root.is_error()) {
+        parse_unterminated_heading(&text)
+    } else {
+        None
+    };
+    if let Some((block_tree, inline_trees)) = &unterminated_heading_trees {
+        block_roots = vec![block_tree.root_node()];
+        inline_roots = inline_trees.iter().map(|tree| tree.root_node()).collect();
+        delimiters.clear();
+        for root in &inline_roots {
+            collect_bracket_math_delimiters(*root, &text, &mut delimiters);
+        }
+    }
     delimiters.sort_by_key(|(range, _)| range.start);
     for root in block_roots {
         extraction.walk_block_layer(root, &delimiters);
@@ -8926,6 +8940,46 @@ fn extract_markers(editor: &Editor, cx: &App) -> Option<MarkerSet> {
         code,
         soft_breaks,
     })
+}
+
+/// Parses a text that the editor's own parse gave up on because it ends in a
+/// heading without a line break, such as a notebook cell holding only `# Setup`.
+///
+/// The grammar requires a line break after a heading. Without one, tree-sitter
+/// either assumes the missing line break or skips the heading's text as an
+/// error, whichever it scores as cheaper, and skipping is cheaper for a text
+/// shorter than ten bytes. The whole tree is then an error with no heading in
+/// it. Parsing a copy with the line break added avoids the choice.
+///
+/// Returns the block tree and one inline tree for each stretch of prose in it.
+/// Offsets match the buffer's, except that a node covering the added line break
+/// ends one byte past the buffer. Returns `None` when the text already ends in a
+/// line break, since the error is then something else.
+fn parse_unterminated_heading(text: &str) -> Option<(tree_sitter::Tree, Vec<tree_sitter::Tree>)> {
+    if text.ends_with(['\n', '\r']) {
+        return None;
+    }
+    let terminated = format!("{text}\n");
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_md::LANGUAGE.into())
+        .log_err()?;
+    let block_tree = parser.parse(&terminated, None)?;
+
+    parser
+        .set_language(&tree_sitter_md::INLINE_LANGUAGE.into())
+        .log_err()?;
+    let mut inline_trees = Vec::new();
+    let mut stack = vec![block_tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "inline" {
+            parser.set_included_ranges(&[node.range()]).log_err()?;
+            inline_trees.push(parser.parse(&terminated, None)?);
+        } else {
+            push_children(node, &mut stack);
+        }
+    }
+    Some((block_tree, inline_trees))
 }
 
 struct Extraction<'a> {

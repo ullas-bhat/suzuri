@@ -916,6 +916,68 @@ async fn test_heading_styles_after_typing_line_terminator(cx: &mut TestAppContex
     assert!((actual - expected).abs() <= 0.0001);
 }
 
+// Without a line break after it, a heading this short makes the grammar's whole
+// tree an error. See `parse_unterminated_heading`.
+#[gpui::test]
+async fn test_short_heading_without_a_line_break_is_styled(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    let row_scale = |cx: &mut EditorTestContext| {
+        cx.update_editor(|editor, _, cx| {
+            editor
+                .display_snapshot(cx)
+                .line_style_for_row(editor::display_map::DisplayRow(0))
+                .map(|style| style.font_scale)
+        })
+    };
+    for level in 1..=6u8 {
+        let expected = cx.update(|_, cx| {
+            MarkdownLivePreviewSettings::get_global(cx)
+                .heading_styles
+                .for_level(level)
+                .font_size
+        });
+        // The lengths run across the ten bytes at which the grammar's result changes.
+        for length in 1..=10 {
+            let title = "a".repeat(length);
+            let source = format!("{} {title}", "#".repeat(level as usize));
+            cx.set_state(&format!("{source}ˇ"));
+            cx.executor().run_until_parked();
+            assert_eq!(row_scale(&mut cx), Some(expected), "{source:?}");
+        }
+    }
+
+    // As it is typed, one character at a time.
+    cx.set_state("ˇ");
+    for character in "# ab".chars() {
+        cx.update_editor(|editor, window, cx| {
+            editor.handle_input(&character.to_string(), window, cx)
+        });
+        cx.executor().run_until_parked();
+    }
+    let expected = cx.update(|_, cx| {
+        MarkdownLivePreviewSettings::get_global(cx)
+            .heading_styles
+            .for_level(1)
+            .font_size
+    });
+    assert_eq!(row_scale(&mut cx), Some(expected));
+
+    // Formatting inside the heading is recognised too.
+    cx.set_state("# **ab**ˇ");
+    cx.executor().run_until_parked();
+    cx.update_editor(|editor, _, cx| {
+        let markers = extract_markers(editor, cx).expect("a markdown buffer has markers");
+        assert_eq!(markers.bold.len(), 1);
+    });
+
+    // Text that is no heading stays plain.
+    for source in ["ab", "#ab", "- ab"] {
+        cx.set_state(&format!("{source}ˇ"));
+        cx.executor().run_until_parked();
+        assert_eq!(row_scale(&mut cx), None, "{source:?}");
+    }
+}
+
 #[gpui::test]
 async fn test_disabling_restores_raw_markdown(cx: &mut TestAppContext) {
     let mut cx = markdown_test_context(cx).await;
