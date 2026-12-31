@@ -648,6 +648,73 @@ pub(super) mod tests {
         assert_eq!(sources(&notebook, cx), ["one"]);
     }
 
+    /// Draws a notebook, and notes at each frame whether a suggestion was on screen.
+    struct FrameRecorder {
+        notebook: Entity<NotebookEditor>,
+        editor: Entity<editor::Editor>,
+        frames: std::rc::Rc<std::cell::RefCell<Vec<bool>>>,
+    }
+
+    impl Render for FrameRecorder {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.frames
+                .borrow_mut()
+                .push(self.editor.read(cx).has_active_edit_prediction());
+            div().size_full().child(self.notebook.clone())
+        }
+    }
+
+    #[gpui::test]
+    async fn test_escape_redraws_without_the_suggestion_at_once(cx: &mut TestAppContext) {
+        let (_, _, notebook, cx) = open_notebook(notebook_json(&["one"], true), cx).await;
+        let editor = notebook.read_with(cx, |notebook, cx| {
+            notebook.selected_cell_editor(cx).unwrap()
+        });
+        let frames = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        cx.update(|window, cx| {
+            let bindings =
+                KeymapFile::load_asset_allow_partial_failure("keymaps/default-macos.json", cx)
+                    .unwrap();
+            cx.bind_keys(bindings);
+            window.replace_root(cx, |_, _| FrameRecorder {
+                notebook: notebook.clone(),
+                editor: editor.clone(),
+                frames: frames.clone(),
+            });
+            window.activate_window();
+            notebook.update(cx, |notebook, cx| {
+                notebook.enter_edit_mode(&EnterEditMode, window, cx)
+            });
+        });
+        editor.update_in(cx, |editor, window, cx| {
+            let copilot = cx.new(|_| FakeCopilot {
+                suggestion: Some(" more"),
+            });
+            editor.set_edit_prediction_provider(
+                Some(copilot),
+                EditPredictionRequestTrigger::Other,
+                window,
+                cx,
+            );
+        });
+        editor.update_in(cx, |editor, window, cx| {
+            editor.move_to_end(&Default::default(), window, cx)
+        });
+        assert_eq!(frames.borrow().last(), Some(&true));
+        frames.borrow_mut().clear();
+        cx.update(|window, cx| {
+            window.dispatch_keystroke(Keystroke::parse("escape").unwrap(), cx);
+            assert!(
+                !window.has_pending_keystrokes(),
+                "escape must not wait for another key"
+            );
+        });
+        // Leaving the cell instead also clears the suggestion, but only after the frame is
+        // drawn and without asking for another, so it stayed on screen until something else
+        // redrew the window.
+        assert_eq!(frames.borrow().last(), Some(&false));
+    }
+
     #[gpui::test]
     fn test_command_mode_formats_the_notebook(cx: &mut TestAppContext) {
         let contexts = &["Workspace", "NotebookEditor notebook_mode=command"];

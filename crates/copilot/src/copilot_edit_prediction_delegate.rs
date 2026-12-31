@@ -126,8 +126,14 @@ impl EditPredictionDelegate for CopilotEditPredictionDelegate {
         }
     }
 
-    fn discard(&mut self, _reason: EditPredictionDiscardReason, _: &mut Context<Self>) {
+    fn discard(&mut self, reason: EditPredictionDiscardReason, _: &mut Context<Self>) {
         self.completion.take();
+        // SUZURI: typing along with a suggestion asks for a newer one while the old one stays
+        // on screen. When the user dismisses it, drop that request too, or its answer brings
+        // the suggestion back a moment later and escape seems not to have worked.
+        if reason == EditPredictionDiscardReason::Rejected {
+            self.pending_refresh = None;
+        }
     }
 
     fn suggest(
@@ -695,6 +701,64 @@ mod tests {
             assert_eq!(editor.display_text(cx), "one\ntwo.foo()\nthree\n");
             assert_eq!(editor.text(cx), "one\n\nthree\n");
         });
+    }
+
+    #[gpui::test]
+    async fn suzuri_dismissed_suggestion_does_not_return(
+        executor: BackgroundExecutor,
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx, |_| {});
+        let (copilot, copilot_lsp) = Copilot::fake(cx);
+        let mut cx = EditorLspTestContext::new_rust(Default::default(), cx).await;
+        let copilot_provider = cx.new(|_| CopilotEditPredictionDelegate::new(copilot));
+        cx.update_editor(|editor, window, cx| {
+            editor.set_edit_prediction_provider(
+                Some(copilot_provider),
+                EditPredictionRequestTrigger::EditorCreated,
+                window,
+                cx,
+            )
+        });
+        cx.set_state("ˇ\n");
+        handle_copilot_completion_request(
+            &copilot_lsp,
+            vec![crate::request::NextEditSuggestion {
+                text: "one.copilot".into(),
+                range: lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 3)),
+                command: None,
+                text_document: lsp::VersionedTextDocumentIdentifier {
+                    uri: Uri::from_file_path(path!("/root/dir/file.rs")).unwrap(),
+                    version: 0,
+                },
+            }],
+        );
+        cx.simulate_input("one");
+        executor.advance_clock(COPILOT_TEST_DEBOUNCE);
+        cx.run_until_parked();
+        cx.update_editor(|editor, _, _| assert!(editor.has_active_edit_prediction()));
+
+        // Typing along with the suggestion keeps it on screen and asks for a newer one.
+        cx.simulate_input(".");
+        cx.update_editor(|editor, window, cx| {
+            assert!(editor.has_active_edit_prediction());
+            editor.cancel(&Default::default(), window, cx);
+            assert!(!editor.has_active_edit_prediction());
+        });
+        executor.advance_clock(COPILOT_TEST_DEBOUNCE);
+        cx.run_until_parked();
+        cx.update_editor(|editor, _, _| {
+            assert!(
+                !editor.has_active_edit_prediction(),
+                "the answer that was on its way must not bring the suggestion back"
+            )
+        });
+
+        // Typing on asks again.
+        cx.simulate_input("c");
+        executor.advance_clock(COPILOT_TEST_DEBOUNCE);
+        cx.run_until_parked();
+        cx.update_editor(|editor, _, _| assert!(editor.has_active_edit_prediction()));
     }
 
     #[gpui::test]

@@ -1,7 +1,9 @@
 # Escape closes a suggestion before leaving the cell
 
-Branch: `notebook-escape`. Based on the fork's `main` at `0ce86cede7`.
-The code is one commit: "Keep the notebook cell when Escape dismisses a suggestion".
+Branches: `notebook-escape`, based on the fork's `main` at `0ce86cede7`, and
+`notebook-escape-delay`, based on `bc7aac236e`. The code is two commits, oldest first:
+"Keep the notebook cell when Escape dismisses a suggestion" and "Stop a dismissed Copilot
+suggestion from coming back".
 
 ## What it does
 
@@ -19,6 +21,14 @@ In a cell, the keymaps bind Escape to `notebook::EnterCommandMode`, so the edito
 Escape handling, which closes popups one press at a time, never ran. Leaving the cell took
 the focus away, and that is what made the suggestion disappear.
 
+It also disappeared late. An editor that loses the focus clears its suggestion only after
+the frame is drawn, and does not ask for a new frame, so the suggestion stayed on screen
+until something else redrew the window.
+
+A second delay applied to ordinary files too. While you type along with a suggestion,
+Copilot is already asked for a newer one. Its answer could arrive just after Escape and
+show the suggestion again. Escape now drops that request as well.
+
 ## What changed
 
 | File | Change |
@@ -27,6 +37,7 @@ the focus away, and that is what made the suggestion disappear.
 | `crates/repl/src/notebook/notebook_ui.rs` | One hunk marked `SUZURI:` in `handle_enter_command_mode`, which stops there if something was closed. |
 | `crates/repl/src/notebook/notebook_ui/cell_history.rs` | `selected_cell_editor` is `pub(super)`. |
 | `crates/repl/src/notebook/notebook_ui/language_server.rs` | The test of a call's parameters also checks Escape. |
+| `crates/copilot/src/copilot_edit_prediction_delegate.rs` | One hunk marked `SUZURI:` in `discard`, which drops the pending request, and its test `suzuri_dismissed_suggestion_does_not_return`. |
 | `crates/repl/Cargo.toml`, `Cargo.lock` | `edit_prediction_types`, for the test only. |
 
 The keymaps did not change. A binding for each popup would have to be repeated in three
@@ -37,8 +48,8 @@ files, and some popups, such as hovers, have no key context to bind to.
 Merging Suzuri into a branch that has this commit keeps the change. For a fresh copy:
 
 ```sh
-git log --oneline --grep "Escape dismisses a suggestion" notebook-escape
-git cherry-pick <commit>
+git log --oneline --grep "Escape dismisses a suggestion" --grep "suggestion from coming back" notebook-escape-delay
+git cherry-pick <first commit> <second commit>
 ```
 
 It needs the notebook changes in `notebook-copilot.md`, `notebook-keybindings.md` and
@@ -46,4 +57,5 @@ It needs the notebook changes in `notebook-copilot.md`, `notebook-keybindings.md
 
 ```sh
 cargo test -p repl -p markdown --lib --features gpui_platform/runtime_shaders notebook
+cargo test -p copilot -p markdown --lib --features gpui_platform/runtime_shaders copilot
 ```
