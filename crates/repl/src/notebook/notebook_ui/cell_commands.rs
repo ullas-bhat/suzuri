@@ -9,6 +9,8 @@
 //!
 //! The keys themselves are in `assets/keymaps/default-*.json`. Deleting, undoing,
 //! running and moving between cells already had commands and only gained keys there.
+//!
+//! What escape closes in a cell before it leaves the cell is here too.
 
 use super::*;
 use gpui::ClipboardItem;
@@ -233,6 +235,34 @@ impl NotebookEditor {
         self.enter_command_mode(window, cx);
         cx.emit(());
     }
+
+    /// Closes whatever escape closes in an ordinary editor: a Copilot suggestion, a hover,
+    /// the parameters of a call, and so on. Returns whether there was anything to close, in
+    /// which case escape must not leave the cell as well.
+    ///
+    /// The keymaps send escape in a cell to `EnterCommandMode`, so `Editor::cancel` never
+    /// sees it. Asking the editor here covers every kind of popup in every keymap, where a
+    /// binding for each would miss those that have no key context, such as a hover.
+    pub(super) fn dismiss_cell_popups(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(editor) = self.selected_cell_editor(cx) else {
+            return false;
+        };
+        // `contains_focused`, because a popup can have an editor of its own.
+        if !editor.focus_handle(cx).contains_focused(window, cx) {
+            return false;
+        }
+        editor.update(cx, |editor, cx| {
+            let dismissed = editor.dismiss_menus_and_popups(true, window, cx);
+            if dismissed {
+                cx.notify();
+            }
+            dismissed
+        })
+    }
 }
 
 #[cfg(test)]
@@ -240,6 +270,10 @@ pub(super) mod tests {
     use super::super::cell_history::HistoryDirection;
     use super::super::disk_sync::tests::{edit_cell, notebook_json, open_notebook, sources, state};
     use super::*;
+    use edit_prediction_types::{
+        EditPrediction, EditPredictionDelegate, EditPredictionDiscardReason, EditPredictionIconSet,
+        EditPredictionRequestTrigger,
+    };
     use gpui::{KeyContext, Keymap, Keystroke, TestAppContext, VisualTestContext};
     use settings::KeymapFile;
 
@@ -508,6 +542,110 @@ pub(super) mod tests {
                 );
             }
         });
+    }
+
+    /// Always suggests the same text at the cursor, until it is dismissed.
+    struct FakeCopilot {
+        suggestion: Option<&'static str>,
+    }
+
+    impl EditPredictionDelegate for FakeCopilot {
+        fn name() -> &'static str {
+            "fake-copilot"
+        }
+
+        fn display_name() -> &'static str {
+            "Fake Copilot"
+        }
+
+        fn show_predictions_in_menu() -> bool {
+            false
+        }
+
+        fn icons(&self, _: &App) -> EditPredictionIconSet {
+            EditPredictionIconSet::new(IconName::Copilot)
+        }
+
+        fn is_enabled(&self, _: &Entity<language::Buffer>, _: language::Anchor, _: &App) -> bool {
+            true
+        }
+
+        fn is_refreshing(&self, _: &App) -> bool {
+            false
+        }
+
+        fn refresh(
+            &mut self,
+            _: Entity<language::Buffer>,
+            _: language::Anchor,
+            _: std::time::Duration,
+            _: EditPredictionRequestTrigger,
+            _: &mut Context<Self>,
+        ) {
+        }
+
+        fn accept(&mut self, _: &mut Context<Self>) {}
+
+        fn discard(&mut self, _: EditPredictionDiscardReason, _: &mut Context<Self>) {
+            self.suggestion = None;
+        }
+
+        fn suggest(
+            &mut self,
+            _: &Entity<language::Buffer>,
+            cursor: language::Anchor,
+            _: &mut Context<Self>,
+        ) -> Option<EditPrediction> {
+            Some(EditPrediction::Local {
+                id: None,
+                edits: vec![(cursor..cursor, self.suggestion?.into())],
+                cursor_position: None,
+                edit_preview: None,
+            })
+        }
+    }
+
+    #[gpui::test]
+    async fn test_escape_dismisses_a_suggestion_before_leaving_the_cell(cx: &mut TestAppContext) {
+        let (_, _, notebook, cx) = open_notebook(notebook_json(&["one"], true), cx).await;
+        run(&notebook, cx, |notebook, window, cx| {
+            notebook.enter_edit_mode(&EnterEditMode, window, cx)
+        });
+        let editor = notebook.read_with(cx, |notebook, cx| {
+            notebook.selected_cell_editor(cx).unwrap()
+        });
+        editor.update_in(cx, |editor, window, cx| {
+            let copilot = cx.new(|_| FakeCopilot {
+                suggestion: Some(" more"),
+            });
+            editor.set_edit_prediction_provider(
+                Some(copilot.clone()),
+                EditPredictionRequestTrigger::Other,
+                window,
+                cx,
+            );
+            // The editor asks for the suggestion when its provider changes.
+            copilot.update(cx, |_, cx| cx.notify());
+        });
+        cx.run_until_parked();
+        assert!(editor.read_with(cx, |editor, _| editor.has_active_edit_prediction()));
+
+        // What escape runs in a cell, which `test_completions_menu_keeps_enter_and_escape`
+        // checks in the keymaps.
+        run(&notebook, cx, |notebook, window, cx| {
+            notebook.handle_enter_command_mode(&EnterCommandMode, window, cx)
+        });
+        assert!(!editor.read_with(cx, |editor, _| editor.has_active_edit_prediction()));
+        notebook.update_in(cx, |notebook, window, cx| {
+            assert!(matches!(notebook.notebook_mode, NotebookMode::Edit));
+            assert!(editor.focus_handle(cx).is_focused(window));
+        });
+
+        run(&notebook, cx, |notebook, window, cx| {
+            notebook.handle_enter_command_mode(&EnterCommandMode, window, cx)
+        });
+        assert_eq!(selected_index_in_command_mode(&notebook, cx), 0);
+        assert_eq!(sources(&notebook, cx), ["one"]);
     }
 
     #[gpui::test]

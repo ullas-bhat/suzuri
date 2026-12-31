@@ -16490,6 +16490,7 @@ dependencies = [
  "collections",
  "command_palette_hooks",
  "db",
+ "edit_prediction_types",
  "editor",
  "feature_flags",
  "file_icons",

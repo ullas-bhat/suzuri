@@ -2862,6 +2862,10 @@ mod tests {
         });
 
         let editor = cell_editor(&notebook, 1, cx);
+        notebook.update_in(cx, |notebook, window, cx| {
+            notebook.selected_cell_index = 1;
+            notebook.enter_edit_mode(&EnterEditMode, window, cx);
+        });
         editor.update_in(cx, |editor, window, cx| {
             editor.move_to_end(&Default::default(), window, cx)
         });
@@ -2883,6 +2887,17 @@ mod tests {
                 .unwrap()
                 .contains(&lsp::Position::new(1, 2))
         );
+
+        // Escape closes the parameters, and only the next one leaves the cell.
+        for still_editing in [true, false] {
+            notebook.update_in(cx, |notebook, window, cx| {
+                notebook.handle_enter_command_mode(&EnterCommandMode, window, cx);
+                assert_eq!(
+                    matches!(notebook.notebook_mode, NotebookMode::Edit),
+                    still_editing
+                );
+            });
+        }
     }
 
     #[gpui::test]

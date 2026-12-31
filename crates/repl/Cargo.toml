@@ -88,6 +88,8 @@ zed_actions.workspace = true
 async-trait.workspace = true
 # SUZURI: for the tests of restoring notebooks.
 db = { workspace = true, features = ["test-support"] }
+# SUZURI: for the test of dismissing a Copilot suggestion.
+edit_prediction_types.workspace = true
 editor = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 http_client = { workspace = true, features = ["test-support"] }

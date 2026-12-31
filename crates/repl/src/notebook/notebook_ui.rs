@@ -1047,6 +1047,10 @@ impl NotebookEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // SUZURI: escape first closes what is showing in the cell; see `cell_commands`.
+        if self.dismiss_cell_popups(window, cx) {
+            return;
+        }
         self.enter_command_mode(window, cx);
     }
 

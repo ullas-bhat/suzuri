@@ -310,7 +310,7 @@ impl NotebookEditor {
         cx.notify();
     }
 
-    fn selected_cell_editor(&self, cx: &App) -> Option<Entity<editor::Editor>> {
+    pub(super) fn selected_cell_editor(&self, cx: &App) -> Option<Entity<editor::Editor>> {
         let id = self.cell_order.get(self.selected_cell_index)?;
         self.cell_map.get(id)?.editor(cx).cloned()
     }

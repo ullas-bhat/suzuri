@@ -7,7 +7,9 @@ default notebook keys" (tests only).
 
 ## The keys
 
-They work in command mode: press Escape to leave a cell, Enter to edit it.
+They work in command mode: press Escape to leave a cell, Enter to edit it. If a Copilot
+suggestion or a popup is showing, the first Escape only closes that; see
+`notebook-escape.md`.
 
 | Key | Does | New? |
 | --- | --- | --- |
