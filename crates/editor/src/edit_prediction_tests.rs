@@ -29,6 +29,7 @@ use crate::{
     AcceptEditPrediction, CodeContextMenu, CompletionContext, CompletionProvider, EditPrediction,
     EditPredictionKeybindAction, EditPredictionKeybindSurface, MenuEditPredictionsPolicy,
     MultiBuffer, ShowCompletions,
+    edit_prediction::suggestion_without_syntax_colors,
     editor_tests::{init_test, update_test_language_settings},
     test::{
         build_editor, editor_lsp_test_context::EditorLspTestContext,
@@ -1901,4 +1902,53 @@ impl EditPredictionDelegate for FakeNonZedEditPredictionDelegate {
     ) -> Option<edit_prediction_types::EditPrediction> {
         self.completion.clone()
     }
+}
+
+// SUZURI: suggestions drawn in a box looked like code that is already there.
+#[gpui::test]
+async fn suzuri_suggestions_in_a_box_have_no_syntax_colors(cx: &mut gpui::TestAppContext) {
+    init_test(cx, |_| {});
+
+    let text = "let x = 1;";
+    let buffer = cx.new(|cx| Buffer::local(text, cx).with_language(language::rust_lang(), cx));
+    buffer.update(cx, |buffer, _| {
+        let syntax_theme = theme::SyntaxTheme::new_test([("keyword", gpui::red())]);
+        buffer.language().unwrap().set_theme(&syntax_theme);
+    });
+    cx.run_until_parked();
+    let edits = buffer.read_with(cx, |buffer, _| {
+        let replaced = buffer.anchor_after(8)..buffer.anchor_before(9);
+        vec![(replaced, Arc::<str>::from("if y { 2 } else { 3 }"))]
+    });
+    let preview = buffer
+        .update(cx, |buffer, cx| {
+            buffer.preview_edits(edits.clone().into(), cx)
+        })
+        .await;
+
+    cx.update(|cx| {
+        let snapshot = buffer.read(cx).snapshot();
+        let suggestion = preview.highlight_edits(&snapshot, &edits, false, cx);
+        assert!(
+            suggestion
+                .highlights
+                .iter()
+                .any(|(_, style)| style.color.is_some())
+        );
+        let plain = suggestion_without_syntax_colors(&suggestion);
+
+        assert_eq!(plain.text, "let x = if y { 2 } else { 3 };");
+        assert!(!plain.highlights.is_empty());
+        for (_, style) in &plain.highlights {
+            assert_eq!(style.color, None);
+        }
+        let added = Some(cx.theme().status().created_background);
+        let marked_as_added = plain
+            .highlights
+            .iter()
+            .filter(|(_, style)| style.background_color == added)
+            .map(|(range, _)| &plain.text[range.clone()])
+            .collect::<String>();
+        assert_eq!(marked_as_added, "if y { 2 } else { 3 }");
+    });
 }

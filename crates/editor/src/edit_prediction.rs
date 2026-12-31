@@ -20,6 +20,37 @@ pub fn make_suggestion_styles(cx: &App) -> EditPredictionStyles {
     }
 }
 
+// SUZURI: begin. A suggestion that replaces code is drawn in a box, which had the full
+// syntax colors, so it was hard to tell from the code around it.
+/// Draws a suggestion in the one color that suggestions inside a line have. The
+/// backgrounds stay, because they mark what the suggestion adds and removes.
+fn suggestion_styled_text(
+    suggestion: &HighlightedText,
+    text_style: &TextStyle,
+    cx: &App,
+) -> gpui::StyledText {
+    let text_style = TextStyle {
+        color: cx.theme().status().predictive,
+        ..text_style.clone()
+    };
+    suggestion_without_syntax_colors(suggestion).to_styled_text(&text_style)
+}
+
+pub(super) fn suggestion_without_syntax_colors(suggestion: &HighlightedText) -> HighlightedText {
+    let highlights = suggestion.highlights.iter().map(|(range, style)| {
+        let background_only = HighlightStyle {
+            background_color: style.background_color,
+            ..HighlightStyle::default()
+        };
+        (range.clone(), background_only)
+    });
+    HighlightedText {
+        text: suggestion.text.clone(),
+        highlights: highlights.collect(),
+    }
+}
+// SUZURI: end
+
 pub(super) enum EditDisplayMode {
     TabAccept,
     DiffPopover,
@@ -2023,7 +2054,8 @@ impl Editor {
             edit_prediction_fallback_text(edits, cx)
         };
 
-        let styled_text = highlighted_edits.to_styled_text(&style.text);
+        // SUZURI: in the suggestion color; see `suggestion_styled_text`.
+        let styled_text = suggestion_styled_text(&highlighted_edits, &style.text, cx);
         let line_count = highlighted_edits.text.lines().count();
 
         const BORDER_WIDTH: Pixels = px(1.);
@@ -2502,8 +2534,8 @@ impl Editor {
                         edit_prediction_fallback_text(edits, cx).first_line_preview()
                     };
 
-                let styled_text = gpui::StyledText::new(highlighted_edits.text)
-                    .with_default_highlights(&style.text, highlighted_edits.highlights);
+                // SUZURI: in the suggestion color; see `suggestion_styled_text`.
+                let styled_text = suggestion_styled_text(&highlighted_edits, &style.text, cx);
 
                 let preview = h_flex()
                     .gap_1()
